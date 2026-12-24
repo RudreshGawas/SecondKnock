@@ -1,9 +1,32 @@
+import asyncio
 import uuid
 
 from fastapi.testclient import TestClient
 
+from app import main
 from app.main import app
 from app.tms import TmsClient, TmsError
+
+
+def test_eval_hooks_remain_enabled_in_production_when_configured(monkeypatch):
+    conversation_id = f"test-production-eval-{uuid.uuid4().hex}"
+
+    async def no_poll():
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(main, "APP_ENV", "production")
+    monkeypatch.setattr(main, "EVAL_ENABLED", True)
+    monkeypatch.setattr(main, "background_polling", no_poll)
+
+    with TestClient(app) as client:
+        response = client.post("/api/eval/conversations", json={
+            "conversation_id": conversation_id,
+            "reason_code": "CUSTOMER_NOT_REACHABLE",
+            "language": "en",
+        })
+
+    assert response.status_code == 200
+    assert response.json()["id"] == conversation_id
 
 
 def test_confirmed_reattempt_is_written_once_and_stop_blocks_followups():

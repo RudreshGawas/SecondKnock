@@ -141,10 +141,13 @@ function App() {
     setLoading(true);
     try {
       if (route === "chat") {
-        const response = await request<Conversation>(`/api/chat/conversations/${selectedId}/messages`, {
-          method: "POST", body: JSON.stringify({ text }),
-        });
-        setSelected(response);
+        await request<{ reply: string | null; state: string; outcome: string | null }>(
+          `/api/chat/conversations/${selectedId}/messages`,
+          {
+            method: "POST", body: JSON.stringify({ text }),
+          },
+        );
+        setSelected(await request<Conversation>(`/api/chat/conversations/${selectedId}/messages`));
       } else if (selected?.takeover) {
         setSelected(await request<Conversation>(`/api/ops/conversations/${selectedId}/messages`, {
           method: "POST", body: JSON.stringify({ text }),

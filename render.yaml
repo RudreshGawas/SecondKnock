@@ -19,7 +19,7 @@ services:
       - key: OPS_PASSWORD
         sync: false
       - key: EVAL_ENABLED
-        value: "false"
+        value: "true"
       - key: FRONTEND_ORIGIN
         sync: false
 databases:

@@ -32,6 +32,8 @@ Local-first pilot application for handling failed deliveries (NDRs), getting cus
 
 4. Open `http://localhost:5173/ops` for the operations console or `/chat` for the customer chat simulator. API health is at `http://localhost:8000/health`; interactive API docs are at `/docs`.
 
+The `/chat` page is the WhatsApp-style web chat for this hackathon; no WhatsApp Business account or onboarding is required.
+
 ## What works in the pilot
 
 - Separate NDR workflows for all five failure reasons; English, Hindi, Hinglish, and Tamil opening templates.
@@ -39,18 +41,44 @@ Local-first pilot application for handling failed deliveries (NDRs), getting cus
 - Day/slot validation, Sunday exclusion, six-digit pincode validation and TMS serviceability check before address write.
 - Webhook deduplication and automatic paginated polling; transient TMS retry/backoff, 28-request/minute/key limiter, and idempotency keys.
 - One reminder followed by operations handoff, human takeover, message timeline, filters, and summary metrics.
-- Eval hooks at `POST /api/eval/conversations` and `POST /api/eval/conversations/{id}/messages`. Disable them in production with `EVAL_ENABLED=false`.
+- Eval hooks at `POST /api/eval/conversations` and `POST /api/eval/conversations/{id}/messages`. Keep `EVAL_ENABLED=true` on the judge deployment; `APP_ENV=production` does not disable these routes.
 - Run the supplied 300-case benchmark with `python scripts\evaluate_samples.py` from `backend` after placing the approved `sample_conversations.jsonl` evaluation fixture in `data\fixtures`; local model/message costs are intentionally reported as unmeasured rather than guessed.
 
 ## Live TMS
 
-Set `TMS_BASE_URL=https://d2fx6o52qv8n2b.cloudfront.net` and `TMS_API_KEY` in the API environment to use the sandbox. Never commit the key. Evaluation calls may supply a per-request `X-TMS-API-Key` header or `tms_api_key` field; it is used transiently and is not stored in the database. The ops console requires `OPS_PASSWORD` when configured; production refuses ops access if it is missing. Set `FRONTEND_ORIGIN` to the exact deployed UI origin.
+The hackathon sandbox gives each API key its own copy of the NDR test data. Create a tenant and key from PowerShell:
 
-To disable local eval hooks, use `EVAL_ENABLED=false`. In production, the pilot fixtures are not seeded automatically; the polling worker ingests live TMS events.
+```powershell
+$tenant = Invoke-RestMethod -Method Post `
+  -Uri "https://d2fx6o52qv8n2b.cloudfront.net/v1/sandbox/tenants" `
+  -ContentType "application/json" `
+  -Body '{"name":"rudresh-staging"}'
+$tenant
+```
+
+Copy the returned API key into the backend's local `.env` or hosting-provider secret settings:
+
+```dotenv
+TMS_BASE_URL=https://d2fx6o52qv8n2b.cloudfront.net
+TMS_API_KEY=<your-sandbox-key>
+```
+
+Never commit or share the key. To verify it from PowerShell, substitute the key locally; the command sends it only in the Authorization header:
+
+```powershell
+$headers = @{ Authorization = "Bearer <your-sandbox-key>" }
+Invoke-RestMethod `
+  -Uri "https://d2fx6o52qv8n2b.cloudfront.net/v1/ndr?status=open&page=1&per_page=5" `
+  -Headers $headers
+```
+
+Set `TMS_BASE_URL` and `TMS_API_KEY` on the backend, then let its poller ingest the sandbox NDRs. Open `/chat`, choose an ingested conversation, confirm a re-attempt, and verify one re-attempt in `GET /v1/shipments/{awb}`. The app supplies idempotency keys to prevent duplicate writes. Evaluation calls may also supply a per-request `X-TMS-API-Key` header or `tms_api_key` field; it is used transiently and is not stored in the database.
+
+Keep `EVAL_ENABLED=true` on the judge deployment. In production, pilot fixtures are not seeded automatically; the polling worker ingests the sandbox events. The ops console requires `OPS_PASSWORD`; production refuses ops access if it is missing. Set `FRONTEND_ORIGIN` to the exact deployed UI origin.
 
 ## Deployment
 
-- `render.yaml` and `backend/Dockerfile` configure the API and PostgreSQL on Render. Set `TMS_API_KEY`, `OPS_PASSWORD`, and `FRONTEND_ORIGIN` as Render secrets/environment values.
+- `render.yaml` and `backend/Dockerfile` configure the API and PostgreSQL on Render. Set `TMS_API_KEY`, `OPS_PASSWORD`, and `FRONTEND_ORIGIN` as Render secrets/environment values. Keep the configured `EVAL_ENABLED=true` for judging.
 - `frontend/vercel.json` configures the Vite UI. Set the Vercel project root directory to `frontend` and `VITE_API_BASE_URL` to the deployed API URL before building.
 - No live deployment is created by this repository: hosting accounts, domain choice, and credentials must be supplied by the operator.
 

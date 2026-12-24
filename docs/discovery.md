@@ -16,9 +16,9 @@ FastAPI receives webhooks and polls paginated NDR events because webhook deliver
 
 The local mode uses the supplied 2,000-event fixture and a mock TMS so the whole flow is testable without secrets. Live mode targets the supplied TMS sandbox and accepts deployment secrets through environment variables. No customer data is sent to an AI service in the default build. Phone numbers are masked in the console; message text is not logged. The configured production API must use a password-protected ops console and an allowlisted frontend origin.
 
-## Out of scope
+## Hackathon channel and out of scope
 
-Real WhatsApp Business onboarding, payment collection (the TMS owns the payment link), complex identity/role management, model training, refund or discount handling, and automatic RTO reversal are out of scope. The chat page is a pilot simulator, not a real messaging channel.
+The built-in `/chat` page provides the WhatsApp-style web chat required for the hackathon; WhatsApp Business setup or onboarding is not required. Payment collection (the TMS owns the payment link), complex identity/role management, model training, refund or discount handling, and automatic RTO reversal remain out of scope.
 
 ## Risks and mitigations
 
