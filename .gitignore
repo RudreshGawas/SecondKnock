@@ -1,0 +1,12 @@
+.env
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+node_modules/
+dist/
+data/*.db
+data/*.db-*
+data/fixtures/ndr_events.jsonl
+data/fixtures/sample_conversations.jsonl
+*.log

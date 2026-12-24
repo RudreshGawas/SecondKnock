@@ -1,0 +1,383 @@
+import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import {
+  Activity, ArrowDown, ArrowLeft, ArrowUpRight, Bot, Check, ChevronDown, CircleHelp,
+  Clock3, Headset, MessageCircle, MoreHorizontal, PackageCheck, Search,
+  Send, ShieldCheck, Siren, Truck, UserRound, X,
+} from "lucide-react";
+
+const API = import.meta.env.VITE_API_BASE_URL || "";
+type Message = { id: number; sender: string; text: string; created_at: string };
+type TimelineEntry = { event_type: string; payload: Record<string, unknown>; created_at: string };
+type Conversation = {
+  id: string; ndr_id: string; awb: string; brand: string; reason_code: string;
+  state: string; language: string; outcome?: string | null; pending_action?: Record<string, unknown> | null; opted_out: boolean;
+  takeover: boolean; customer_name: string; phone_masked: string; city: string;
+  created_at: string; updated_at: string; messages_count: number; last_message?: string; messages?: Message[];
+};
+type Metrics = {
+  total: number; resolved: number; rescued: number; active: number; opt_outs: number;
+  confirmed_writes: number; rescue_rate: number; cost_per_rescue_inr: number | null;
+};
+
+const reasonLabels: Record<string, string> = {
+  CUSTOMER_NOT_REACHABLE: "Not reachable",
+  ADDRESS_ISSUE: "Address issue",
+  FUTURE_DELIVERY_REQUESTED: "Future delivery",
+  CUSTOMER_REFUSED: "Customer refused",
+  COD_NOT_READY: "COD not ready",
+};
+
+const when = (date: string) => new Date(date).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" });
+const humanize = (value: string) => value.replaceAll("_", " ").toLowerCase().replace(/^\w/, (c) => c.toUpperCase());
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (init?.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+  if (url.startsWith("/api/ops")) {
+    const password = sessionStorage.getItem("opsPassword");
+    if (password) headers.set("X-Ops-Password", password);
+  }
+  const response = await fetch(API + url, { ...init, headers });
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}));
+    throw new Error(body.detail || `Request failed (${response.status})`);
+  }
+  return response.json() as Promise<T>;
+}
+
+function App() {
+  const [route, setRoute] = useState(window.location.pathname === "/chat" ? "chat" : "ops");
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [selectedId, setSelectedId] = useState("");
+  const [selected, setSelected] = useState<Conversation | null>(null);
+  const [timeline, setTimeline] = useState<TimelineEntry[]>([]);
+  const [detailView, setDetailView] = useState<"chat" | "timeline">("chat");
+  const [tmsMode, setTmsMode] = useState("checking");
+  const [metrics, setMetrics] = useState<Metrics | null>(null);
+  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState("active");
+  const [reasonFilter, setReasonFilter] = useState("");
+  const [draft, setDraft] = useState("");
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [polling, setPolling] = useState(false);
+  const [passwordOpen, setPasswordOpen] = useState(false);
+  const [passwordDraft, setPasswordDraft] = useState(sessionStorage.getItem("opsPassword") || "");
+
+  const loadOps = useCallback(async () => {
+    try {
+      const [rows, totals] = await Promise.all([
+        request<Conversation[]>(`/api/ops/conversations?status=${filter}&reason=${reasonFilter}&query=${encodeURIComponent(query)}&limit=100`),
+        request<Metrics>("/api/ops/metrics"),
+      ]);
+      setConversations(rows);
+      setMetrics(totals);
+      setError("");
+      if (!selectedId && rows.length) setSelectedId(rows[0].id);
+      if (selectedId && rows.every((row) => row.id !== selectedId) && rows.length) setSelectedId(rows[0].id);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not load operations data");
+    }
+  }, [filter, query, reasonFilter, selectedId]);
+
+  const loadChat = useCallback(async () => {
+    try {
+      const rows = await request<Conversation[]>("/api/chat/conversations?limit=80");
+      setConversations(rows);
+      if (!selectedId && rows.length) setSelectedId(rows[0].id);
+      if (selectedId) {
+        const detail = await request<Conversation>(`/api/chat/conversations/${selectedId}/messages`);
+        setSelected(detail);
+      } else if (rows.length) {
+        setSelectedId(rows[0].id);
+        setSelected(await request<Conversation>(`/api/chat/conversations/${rows[0].id}/messages`));
+      }
+      setError("");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not load chat");
+    }
+  }, [selectedId]);
+
+  useEffect(() => {
+    window.history.replaceState({}, "", route === "chat" ? "/chat" : "/ops");
+  }, [route]);
+
+  useEffect(() => {
+    if (route === "ops") void loadOps();
+    else void loadChat();
+    const timer = window.setInterval(() => {
+      if (route === "ops") void loadOps();
+      else void loadChat();
+    }, 12000);
+    return () => window.clearInterval(timer);
+  }, [route, loadOps, loadChat]);
+
+  useEffect(() => {
+    if (route !== "ops" || !selectedId) return;
+    Promise.all([
+      request<Conversation>(`/api/ops/conversations/${selectedId}`),
+      request<TimelineEntry[]>(`/api/ops/conversations/${selectedId}/timeline`),
+    ])
+      .then(([conversation, events]) => {
+        setSelected(conversation);
+        setTimeline(events);
+      })
+      .catch((e: unknown) => setError(e instanceof Error ? e.message : "Could not load conversation"));
+  }, [route, selectedId]);
+
+  const chatMessages = useMemo(() => selected?.messages || [], [selected]);
+
+  useEffect(() => {
+    request<{ mode: string }>("/health")
+      .then((health) => setTmsMode(health.mode))
+      .catch(() => setTmsMode("unavailable"));
+  }, []);
+
+  async function sendMessage(event: FormEvent) {
+    event.preventDefault();
+    if (!draft.trim() || !selectedId || loading) return;
+    const text = draft.trim();
+    setDraft("");
+    setLoading(true);
+    try {
+      if (route === "chat") {
+        const response = await request<Conversation>(`/api/chat/conversations/${selectedId}/messages`, {
+          method: "POST", body: JSON.stringify({ text }),
+        });
+        setSelected(response);
+      } else if (selected?.takeover) {
+        setSelected(await request<Conversation>(`/api/ops/conversations/${selectedId}/messages`, {
+          method: "POST", body: JSON.stringify({ text }),
+        }));
+      } else {
+        setError("Take over this conversation before sending a message as an operator.");
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Message could not be sent");
+      setDraft(text);
+    } finally {
+      setLoading(false);
+      if (route === "ops") void loadOps();
+    }
+  }
+
+  async function selectConversation(id: string) {
+    setSelectedId(id);
+    try {
+      const detail = await request<Conversation>(
+        route === "chat" ? `/api/chat/conversations/${id}/messages` : `/api/ops/conversations/${id}`,
+      );
+      setSelected(detail);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not load conversation");
+    }
+  }
+
+  async function changeTakeover() {
+    if (!selected) return;
+    const action = selected.takeover ? "release" : "takeover";
+    try {
+      const updated = await request<Conversation>(`/api/ops/conversations/${selected.id}/${action}`, { method: "POST" });
+      setSelected(updated);
+      void loadOps();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not update takeover status");
+    }
+  }
+
+  async function retryPendingWrite() {
+    if (!selected) return;
+    try {
+      const updated = await request<Conversation>(`/api/ops/conversations/${selected.id}/retry-write`, { method: "POST" });
+      setSelected(updated);
+      void loadOps();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "TMS write retry failed");
+    }
+  }
+
+  async function pollNow() {
+    setPolling(true);
+    try {
+      const result = await request<{ ingested: number }>("/api/ops/poll", { method: "POST" });
+      setError(result.ingested ? `Synced ${result.ingested} new NDRs.` : "TMS is up to date.");
+      void loadOps();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "TMS sync failed");
+    } finally {
+      setPolling(false);
+    }
+  }
+
+  function savePassword(event: FormEvent) {
+    event.preventDefault();
+    sessionStorage.setItem("opsPassword", passwordDraft);
+    setPasswordOpen(false);
+    void loadOps();
+  }
+
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <button className="brand-lockup" onClick={() => setRoute("ops")} aria-label="Go to operations">
+          <span className="brand-icon"><PackageCheck size={19} /></span>
+          <span><strong>Dellivery</strong><small>RESCUE DESK</small></span>
+        </button>
+        <div className="topbar-center"><span className="live-dot" /> PILOT WORKSPACE <span className="topbar-divider">/</span> INDIA</div>
+        <div className="topbar-actions">
+          <button className="icon-btn" title="Ops password" onClick={() => setPasswordOpen(true)}><ShieldCheck size={17} /></button>
+          <button className="profile-chip" onClick={() => setPasswordOpen(true)}><span className="avatar avatar-sm">RG</span><span>Ops team</span><ChevronDown size={14} /></button>
+        </div>
+      </header>
+
+      <div className="workspace">
+        <aside className="sidebar">
+          <div className="sidebar-label">WORKSPACE</div>
+          <button className={`nav-item ${route === "ops" ? "active" : ""}`} onClick={() => setRoute("ops")}><Activity size={17} /> Operations <span className="nav-count">{metrics?.active ?? "—"}</span></button>
+          <button className={`nav-item ${route === "chat" ? "active" : ""}`} onClick={() => setRoute("chat")}><MessageCircle size={17} /> Customer chat</button>
+          <div className="sidebar-label sidebar-section">MONITORING</div>
+          <div className="status-card"><span className="status-icon"><Truck size={15} /></span><span><b>TMS connection</b><small><i className={`live-dot ${tmsMode === "unavailable" ? "offline" : ""}`} /> {humanize(tmsMode)} mode</small></span><ArrowUpRight size={14} /></div>
+          <div className="sidebar-bottom">
+            <div className="safety-note"><ShieldCheck size={15} /><span>Customer numbers are masked.<br />No customer data sent to AI.</span></div>
+            <span className="version">NDR RESCUE · PILOT 1.0</span>
+          </div>
+        </aside>
+
+        <main className="main-content">
+          {route === "ops" ? (
+            <section className="ops-page">
+              <div className="page-heading">
+                <div><div className="eyebrow">OVERVIEW <span>/</span> NDR MANAGEMENT</div><h1>Operations desk</h1><p>Monitor failed deliveries, rescue shipments, and step in when needed.</p></div>
+                <button className="button button-outline" onClick={() => void pollNow()} disabled={polling}><ArrowDown size={15} />{polling ? "Syncing…" : "Sync TMS"}</button>
+              </div>
+              <div className="metric-grid">
+                <Metric icon={<Activity size={17} />} label="Open conversations" value={metrics?.active ?? "—"} hint="Needs attention" tone="blue" />
+                <Metric icon={<PackageCheck size={17} />} label="Shipments rescued" value={metrics?.rescued ?? "—"} hint={`${metrics?.rescue_rate ?? 0}% of all NDRs`} tone="green" />
+                <Metric icon={<Clock3 size={17} />} label="Confirmed TMS writes" value={metrics?.confirmed_writes ?? "—"} hint="Idempotent write-back" tone="amber" />
+                <Metric icon={<ShieldCheck size={17} />} label="Cost per rescue" value={metrics?.cost_per_rescue_inr == null ? "—" : `₹${metrics.cost_per_rescue_inr.toFixed(2)}`} hint="Not measured in local mode" tone="violet" />
+              </div>
+              <div className="workboard">
+                <div className="queue-panel">
+                  <div className="queue-heading"><div><h2>Conversations <span className="count-pill">{conversations.length}</span></h2><p>Review and assist customer cases</p></div></div>
+                  <div className="queue-tools">
+                    <label className="searchbox"><Search size={15} /><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search AWB or NDR" /></label>
+                    <select value={filter} onChange={(e) => setFilter(e.target.value)} aria-label="Conversation status">
+                      <option value="active">All active</option><option value="resolved">Resolved</option><option value="human">Human takeover</option><option value="opted_out">Opted out</option>
+                    </select>
+                    <select value={reasonFilter} onChange={(e) => setReasonFilter(e.target.value)} aria-label="NDR reason">
+                      <option value="">All reasons</option>{Object.entries(reasonLabels).map(([code, label]) => <option value={code} key={code}>{label}</option>)}
+                    </select>
+                  </div>
+                  <div className="conversation-list">
+                    {conversations.map((item) => <ConversationRow key={item.id} item={item} active={selectedId === item.id} onClick={() => void selectConversation(item.id)} />)}
+                    {!conversations.length && <div className="empty-list"><Search size={20} /><span>No conversations match these filters.</span></div>}
+                  </div>
+                  <div className="queue-footer">Showing latest {conversations.length} conversations <button onClick={() => void loadOps()}>Refresh</button></div>
+                </div>
+                <div className="detail-panel">
+                  {selected ? (
+                    <>
+                      <div className="detail-header">
+                        <div className="customer-heading"><span className="avatar">{initials(selected.customer_name)}</span><div><h2>{selected.customer_name}</h2><p>{selected.phone_masked} <span>·</span> {selected.city}</p></div></div>
+                        <div className="header-actions"><StatePill state={selected.state} /><button className="icon-btn" title="More actions"><MoreHorizontal size={19} /></button></div>
+                      </div>
+                      <div className="shipment-strip">
+                        <div><span className="strip-label">SHIPMENT</span><strong>{selected.awb}</strong></div><div><span className="strip-label">BRAND</span><strong>{selected.brand}</strong></div><div><span className="strip-label">NDR REASON</span><strong>{reasonLabels[selected.reason_code] || humanize(selected.reason_code)}</strong></div><div><span className="strip-label">LANGUAGE</span><strong>{selected.language.toUpperCase()}</strong></div>
+                      </div>
+                      <div className="detail-tabs">
+                        <button className={detailView === "chat" ? "selected" : ""} onClick={() => setDetailView("chat")}><MessageCircle size={13} /> Conversation</button>
+                        <button className={detailView === "timeline" ? "selected" : ""} onClick={() => setDetailView("timeline")}><Clock3 size={13} /> Shipment timeline</button>
+                      </div>
+                      {detailView === "chat" ? <div className="chat-log">
+                        {selected.messages?.map((message) => <ChatBubble key={message.id} message={message} />)}
+                        {!selected.messages?.length && <div className="empty-list"><MessageCircle size={20} />No messages yet.</div>}
+                      </div> : <div className="timeline-log">
+                        {timeline.map((event, index) => {
+                          const payloadText = event.payload.payload == null ? "" : String(JSON.stringify(event.payload.payload));
+                          return <div className="timeline-item" key={`${event.event_type}-${event.created_at}-${index}`}>
+                          <span className="timeline-marker"><span /></span><div><strong>{humanize(event.event_type)}</strong><time>{new Date(event.created_at).toLocaleString("en-IN")}</time>
+                          {payloadText && <small>{payloadText}</small>}
+                          </div>
+                        </div>;
+                        })}
+                        {!timeline.length && <div className="empty-list"><Clock3 size={20} />No TMS events recorded.</div>}
+                      </div>}
+                      <div className="operator-bar">
+                        <div className="operator-status"><span className={selected.takeover ? "status-dot orange" : "status-dot"} />{selected.takeover ? "You have taken over" : "Agent is handling this conversation"}</div>
+                        <div className="operator-actions">
+                          <button className={`button ${selected.takeover ? "button-outline" : "button-dark"}`} onClick={() => void changeTakeover()}><Headset size={15} />{selected.takeover ? "Release to agent" : "Take over"}</button>
+                          {selected.pending_action && <button className="button button-warning" onClick={() => void retryPendingWrite()}><Activity size={14} />Retry TMS write</button>}
+                        </div>
+                      </div>
+                      <form className="message-compose" onSubmit={(e) => void sendMessage(e)}>
+                        <input value={draft} onChange={(e) => setDraft(e.target.value)} placeholder={selected.takeover ? "Reply as an operator…" : "Take over to send a message"} disabled={!selected.takeover || loading || selected.opted_out} />
+                        <button className="send-btn" type="submit" disabled={!selected.takeover || !draft.trim() || loading}><Send size={16} /></button>
+                      </form>
+                    </>
+                  ) : <div className="empty-detail"><div className="empty-icon"><MessageCircle size={22} /></div><h3>Select a conversation</h3><p>Choose an NDR from the queue to view its timeline and chat.</p></div>}
+                </div>
+              </div>
+              <div className="page-footer"><span><ShieldCheck size={14} /> Safe operations are on: explicit confirmation required before every TMS write.</span><button><CircleHelp size={14} /> Need help?</button></div>
+            </section>
+          ) : (
+            <section className="chat-page">
+              <div className="page-heading"><div><div className="eyebrow">PILOT PREVIEW <span>/</span> CUSTOMER CHAT</div><h1>Chat simulator</h1><p>Try the customer flow using a pilot NDR. No real messages are sent.</p></div><button className="button button-outline" onClick={() => setRoute("ops")}><ArrowLeft size={15} /> Back to operations</button></div>
+              <div className="chat-simulator">
+                <div className="simulator-rail">
+                  <div className="simulator-title"><h2>Choose an NDR</h2><span className="count-pill">{conversations.length}</span></div>
+                  {conversations.slice(0, 100).map((item) => <ConversationRow key={item.id} item={item} active={selectedId === item.id} onClick={() => void selectConversation(item.id)} />)}
+                </div>
+                <div className="simulator-body">
+                  {selected ? <>
+                    <div className="sim-top"><div className="customer-heading"><span className="avatar">{initials(selected.customer_name)}</span><div><h2>{selected.customer_name}</h2><p>{selected.awb} · {humanize(selected.state)}</p></div></div><span className="secure-tag"><ShieldCheck size={14} /> Demo</span></div>
+                    <div className="whatsapp-wall">
+                      <div className="date-divider"><span>Today</span></div>
+                      {chatMessages.map((message) => <ChatBubble key={message.id} message={message} />)}
+                    </div>
+                    <form className="sim-compose" onSubmit={(e) => void sendMessage(e)}>
+                      <input value={draft} onChange={(e) => setDraft(e.target.value)} placeholder={selected.opted_out ? "This customer has opted out" : "Type a customer reply…"} disabled={selected.opted_out || loading} />
+                      <button className="send-btn" type="submit" disabled={selected.opted_out || !draft.trim() || loading}><Send size={16} /></button>
+                    </form>
+                    <div className="sim-note"><ShieldCheck size={13} /> Confirmed responses are written to the local mock TMS.</div>
+                  </> : <div className="empty-detail"><div className="empty-icon"><MessageCircle size={22} /></div><h3>Pick a sample conversation</h3><p>Reply in natural language to test dates, address corrections, opt-out, and more.</p></div>}
+                </div>
+              </div>
+            </section>
+          )}
+        </main>
+      </div>
+
+      {error && <div className="toast"><Siren size={15} />{error}<button onClick={() => setError("")} aria-label="Dismiss"><X size={15} /></button></div>}
+      {passwordOpen && <div className="modal-backdrop" onClick={() => setPasswordOpen(false)}><form className="password-modal" onSubmit={savePassword} onClick={(e) => e.stopPropagation()}><button type="button" className="modal-close" onClick={() => setPasswordOpen(false)}><X size={17} /></button><div className="modal-icon"><ShieldCheck size={20} /></div><h2>Ops console access</h2><p>Enter the configured operations password. Stored only in this browser session.</p><input type="password" value={passwordDraft} onChange={(e) => setPasswordDraft(e.target.value)} placeholder="OPS_PASSWORD" autoFocus /><button className="button button-dark" type="submit"><Check size={15} /> Save password</button></form></div>}
+    </div>
+  );
+}
+
+function Metric({ icon, label, value, hint, tone }: { icon: ReactNode; label: string; value: string | number; hint: string; tone: string }) {
+  return <article className="metric-card"><div className={`metric-icon ${tone}`}>{icon}</div><div className="metric-label">{label}</div><strong>{value}</strong><small>{hint}</small></article>;
+}
+
+function ConversationRow({ item, active, onClick }: { item: Conversation; active: boolean; onClick: () => void }) {
+  return <button className={`conversation-row ${active ? "selected" : ""}`} onClick={onClick}>
+    <span className="avatar avatar-list">{initials(item.customer_name)}</span><span className="row-content">
+      <span className="row-title"><b>{item.customer_name}</b><time>{when(item.updated_at)}</time></span>
+      <span className="row-subtitle">{item.awb} <span>·</span> {reasonLabels[item.reason_code] || humanize(item.reason_code)}</span>
+      <span className="row-preview">{item.last_message || humanize(item.state)}</span>
+    </span><span className={`row-state ${item.takeover ? "human" : item.state === "resolved" ? "done" : ""}`}>{item.takeover ? "HUMAN" : item.state === "resolved" ? "DONE" : item.language.toUpperCase()}</span>
+  </button>;
+}
+
+function ChatBubble({ message }: { message: Message }) {
+  const own = message.sender !== "customer";
+  return <div className={`chat-line ${own ? "outgoing" : "incoming"}`}><div className={`bubble ${own ? "bubble-out" : "bubble-in"}`}><span className="bubble-sender">{message.sender === "assistant" ? <><Bot size={12} /> Dellivery assistant</> : message.sender === "human" ? <><UserRound size={12} /> Operations</> : "Customer"}</span><p>{message.text}</p><time>{when(message.created_at)}</time></div></div>;
+}
+
+function StatePill({ state }: { state: string }) {
+  return <span className={`state-pill ${state === "resolved" ? "resolved" : state === "human" ? "human" : state === "opted_out" ? "opted" : ""}`}><span />{humanize(state)}</span>;
+}
+
+function initials(name: string) {
+  return name.split(/\s+/).slice(0, 2).map((part) => part[0] || "").join("").toUpperCase() || "CU";
+}
+
+export default App;

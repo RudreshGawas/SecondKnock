@@ -1,0 +1,73 @@
+# Dellivery NDR Rescue
+
+Local-first pilot application for handling failed deliveries (NDRs), getting customer-confirmed resolutions, and recording actions in a TMS. Includes a FastAPI backend, a React/Vite chat simulator and ops console, the supplied pilot fixtures, and a mock TMS mode.
+
+## Requirements
+
+- Python 3.11+
+- Node.js 20+
+
+## Run locally
+
+1. Copy `.env.example` to `.env`. The defaults use SQLite and the local mock TMS; no external credentials are needed.
+2. Start the API:
+
+   ```powershell
+   cd backend
+   python -m venv .venv
+   .venv\Scripts\Activate.ps1
+   pip install -r requirements.txt
+   uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+   ```
+
+   If the approved local `data\fixtures\ndr_events.jsonl` file is present, the first development start imports its NDR events into `data\ndr_rescue.db`. Pilot fixtures are excluded from source control because they may contain customer personal data.
+
+3. In a second terminal, start the UI:
+
+   ```powershell
+   cd frontend
+   npm install
+   npm run dev
+   ```
+
+4. Open `http://localhost:5173/ops` for the operations console or `/chat` for the customer chat simulator. API health is at `http://localhost:8000/health`; interactive API docs are at `/docs`.
+
+## What works in the pilot
+
+- Separate NDR workflows for all five failure reasons; English, Hindi, Hinglish, and Tamil opening templates.
+- Confirmation-gated re-attempt, address, prepaid, and RTO write-backs; an explicit STOP flow and abuse-safe close.
+- Day/slot validation, Sunday exclusion, six-digit pincode validation and TMS serviceability check before address write.
+- Webhook deduplication and automatic paginated polling; transient TMS retry/backoff, 28-request/minute/key limiter, and idempotency keys.
+- One reminder followed by operations handoff, human takeover, message timeline, filters, and summary metrics.
+- Eval hooks at `POST /api/eval/conversations` and `POST /api/eval/conversations/{id}/messages`. Disable them in production with `EVAL_ENABLED=false`.
+- Run the supplied 300-case benchmark with `python scripts\evaluate_samples.py` from `backend` after placing the approved `sample_conversations.jsonl` evaluation fixture in `data\fixtures`; local model/message costs are intentionally reported as unmeasured rather than guessed.
+
+## Live TMS
+
+Set `TMS_BASE_URL=https://d2fx6o52qv8n2b.cloudfront.net` and `TMS_API_KEY` in the API environment to use the sandbox. Never commit the key. Evaluation calls may supply a per-request `X-TMS-API-Key` header or `tms_api_key` field; it is used transiently and is not stored in the database. The ops console requires `OPS_PASSWORD` when configured; production refuses ops access if it is missing. Set `FRONTEND_ORIGIN` to the exact deployed UI origin.
+
+To disable local eval hooks, use `EVAL_ENABLED=false`. In production, the pilot fixtures are not seeded automatically; the polling worker ingests live TMS events.
+
+## Deployment
+
+- `render.yaml` and `backend/Dockerfile` configure the API and PostgreSQL on Render. Set `TMS_API_KEY`, `OPS_PASSWORD`, and `FRONTEND_ORIGIN` as Render secrets/environment values.
+- `frontend/vercel.json` configures the Vite UI. Set the Vercel project root directory to `frontend` and `VITE_API_BASE_URL` to the deployed API URL before building.
+- No live deployment is created by this repository: hosting accounts, domain choice, and credentials must be supplied by the operator.
+
+## Tests
+
+```powershell
+cd backend
+pytest
+```
+
+For frontend type-check/build:
+
+```powershell
+cd frontend
+npm run build
+```
+
+## Pilot data and discovery
+
+The original pilot NDR events and labeled conversations are intentionally not included in source control; provide approved local copies in `data/fixtures/` when needed. Discovery assumptions, scope, metrics, and risks are in [docs/discovery.md](docs/discovery.md).
