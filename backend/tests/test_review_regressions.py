@@ -237,6 +237,96 @@ def test_optional_llm_uses_masked_text_and_only_returns_validated_intent(monkeyp
     assert "Rudresh" not in serialized
 
 
+def test_optional_llm_filters_private_history_and_only_returns_replies_for_questions(monkeypatch):
+    class FakeResponse:
+        def __init__(self, tool_input):
+            self.tool_input = tool_input
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"content": [{"type": "tool_use", "input": self.tool_input}]}
+
+    captured = []
+    responses = iter([
+        {"intent": "question", "reply": "I’m the delivery assistant."},
+        {"intent": "schedule", "reply": "I’m the delivery assistant.", "day_offset": 1},
+    ])
+
+    def fake_post(url, **kwargs):
+        captured.append(kwargs)
+        return FakeResponse(next(responses))
+
+    monkeypatch.setattr(llm, "LLM_ENABLED", True)
+    monkeypatch.setattr(llm, "ANTHROPIC_API_KEY", "test-api-key")
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    recent_history = [
+        {"sender": "assistant", "text": "Choose a day in the next 3 days."},
+        {"sender": "customer", "text": "Who are you?"},
+    ]
+
+    question = llm.understand(
+        "Who are you?", "CUSTOMER_NOT_REACHABLE", None, recent_history, []
+    )
+    schedule = llm.understand(
+        "tomorrow", "CUSTOMER_NOT_REACHABLE", None, [], []
+    )
+
+    assert question == {"intent": "question", "reply": "I’m the delivery assistant."}
+    assert schedule == {"intent": "schedule", "day_offset": 1}
+    assert "next 3 days" not in captured[0]["json"]["system"]
+    assert llm.understand(
+        "after 6?", "CUSTOMER_NOT_REACHABLE", None, recent_history, []
+    ) is None
+    assert len(captured) == 2
+
+
+def test_customer_question_uses_llm_reply_with_unset_message_timestamp(monkeypatch):
+    conversation_id = f"test-llm-question-{uuid.uuid4().hex}"
+
+    class FakeResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"content": [{
+                "type": "tool_use",
+                "input": {
+                    "intent": "question",
+                    "reply": "I’m the assistant helping with your delivery.",
+                },
+            }]}
+
+    original_create_message = main.create_message
+
+    def create_message_with_unset_customer_timestamp(db, conversation_id, sender, text):
+        message = original_create_message(db, conversation_id, sender, text)
+        if sender == "customer":
+            message.created_at = None
+        return message
+
+    monkeypatch.setattr(main, "create_message", create_message_with_unset_customer_timestamp)
+    monkeypatch.setattr(main, "LLM_ENABLED", True)
+    monkeypatch.setattr(llm, "LLM_ENABLED", True)
+    monkeypatch.setattr(llm, "ANTHROPIC_API_KEY", "test-api-key")
+    monkeypatch.setattr(llm.httpx, "post", lambda url, **kwargs: FakeResponse())
+
+    with TestClient(app) as client:
+        client.post("/api/eval/conversations", json={
+            "conversation_id": conversation_id,
+            "reason_code": "CUSTOMER_NOT_REACHABLE",
+            "language": "en",
+        })
+        response = client.post(
+            f"/api/eval/conversations/{conversation_id}/messages",
+            json={"text": "Who are you?"},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["reply"] == "I’m the assistant helping with your delivery."
+
+
 def test_tms_poll_skips_malformed_records_without_dropping_valid_records(monkeypatch):
     valid_id = f"valid-ndr-{uuid.uuid4().hex}"
 

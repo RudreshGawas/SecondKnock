@@ -28,6 +28,10 @@ TOOL = {
         "required": ["intent"],
         "properties": {
             "intent": {"type": "string", "enum": sorted(INTENTS)},
+            "reply": {
+                "type": "string",
+                "description": "Optional concise customer-facing answer for question or other intents only.",
+            },
             "day_offset": {"type": "integer", "description": "Days from today, from 0 to 3"},
             "slot": {"type": "string", "enum": sorted(SLOTS)},
         },
@@ -47,10 +51,12 @@ def understand(
     if not ANTHROPIC_API_KEY:
         logger.warning("LLM interpretation is enabled but ANTHROPIC_API_KEY is missing")
         return None
-    if PRIVATE_CONTENT_RE.search(text) or any(
-        PRIVATE_CONTENT_RE.search(str(item.get("text") or "")) for item in history[-6:]
-    ):
+    if PRIVATE_CONTENT_RE.search(text):
         return None
+    history = [
+        item for item in history
+        if not PRIVATE_CONTENT_RE.search(item.get("text") or "")
+    ]
 
     sanitized_history = "\n".join(
         f"{item.get('sender', 'customer')}: {agent.mask_pii(item.get('text', ''), known_pii)}"
@@ -62,8 +68,8 @@ def understand(
     system = (
         f"Today is {agent.today_ist():%A %Y-%m-%d}. NDR reason: {reason}. "
         f"Pending action: {sanitized_pending}. Recent chat: {sanitized_history}. "
-        "Interpret intent only; never claim an action "
-        "is completed, promise refunds, or infer consent. Use a tool call."
+        "Classify the intent and, only for question or other, provide a concise helpful reply. "
+        "Never claim an action is completed, promise refunds, or infer consent. Use a tool call."
     )
     try:
         response = httpx.post(
@@ -102,6 +108,9 @@ def understand(
     if not isinstance(intent, str) or intent not in INTENTS:
         return None
     output: dict[str, Any] = {"intent": intent}
+    reply = result.get("reply")
+    if intent in {"question", "other"} and isinstance(reply, str) and reply.strip():
+        output["reply"] = agent.mask_pii(reply.strip()[:500], known_pii)
     offset = result.get("day_offset")
     if isinstance(offset, int) and not isinstance(offset, bool) and 0 <= offset <= 3:
         output["day_offset"] = offset

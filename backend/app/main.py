@@ -468,7 +468,8 @@ def process_customer_message(db: Session, conversation: Conversation, text: str,
         history = [
             {"sender": message.sender, "text": message.text}
             for message in sorted(
-                conversation.messages, key=lambda item: normalized_datetime(item.created_at)
+                conversation.messages,
+                key=lambda item: normalized_datetime(item.created_at or current_time()),
             )[-6:]
         ]
         interpretation = llm.understand(
@@ -642,7 +643,7 @@ def process_customer_message(db: Session, conversation: Conversation, text: str,
             reply = agent.confirmation_text(conversation.pending_action, language)
         else:
             if (interpretation or {}).get("intent") in {"question", "other"}:
-                reply = policy_reply(reason, language, "redirect")
+                reply = (interpretation or {}).get("reply") or policy_reply(reason, language, "redirect")
                 conversation.redirect_count = 0
             elif agent.is_off_topic(text):
                 conversation.redirect_count += 1
