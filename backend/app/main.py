@@ -3,24 +3,32 @@ import hashlib
 import json
 import logging
 import re
+import secrets
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sqlalchemy import desc, func, or_, select
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
 
 from . import agent
-from .config import APP_ENV, EVAL_ENABLED, FRONTEND_ORIGIN, OPS_PASSWORD, POLL_INTERVAL_SECONDS, ROOT
+from . import llm
+from .config import (
+    ANTHROPIC_API_KEY, APP_ENV, EVAL_ENABLED, FRONTEND_ORIGIN, LLM_ENABLED, OPS_PASSWORD,
+    POLL_INTERVAL_SECONDS, ROOT, TMS_WEBHOOK_SECRET,
+)
 from .db import Base, SessionLocal, engine, get_db
-from .models import BrandConfig, Conversation, Message, NdrEvent, TimelineEvent, TmsWrite, WebhookReceipt
-from .tms import TmsClient, TmsError, normalize_api_date
+from .models import (
+    BrandConfig, ChatAccessToken, Conversation, Message, NdrEvent, TimelineEvent, TmsWrite,
+    WebhookReceipt,
+)
+from .tms import TmsClient, TmsError
 
 logger = logging.getLogger("ndr_rescue")
 
@@ -97,6 +105,7 @@ def create_conversation(db: Session, ndr: NdrEvent, conversation_id: str | None 
     )
     db.add(conversation)
     db.flush()
+    ensure_chat_token(db, conversation)
     create_message(db, conversation.id, "assistant", agent.opening_message(ndr.reason_code, ndr.language))
     append_timeline(db, ndr.awb, "conversation_opened", {"conversation_id": conversation.id})
     return conversation
@@ -114,6 +123,9 @@ def upsert_ndr(db: Session, payload: dict) -> tuple[NdrEvent, bool]:
     if existing:
         return existing, False
     customer = payload.get("customer") or {}
+    address = payload.get("address") or {}
+    if not isinstance(customer, dict) or not isinstance(address, dict):
+        raise HTTPException(422, "TMS event customer and address fields must be objects")
     ndr = NdrEvent(
         ndr_id=ndr_id,
         awb=awb,
@@ -150,15 +162,34 @@ def ops_access(x_ops_password: str | None = Header(default=None)):
         raise HTTPException(401, "Ops password required")
 
 
-def get_conversation(db: Session, conversation_id: str) -> Conversation:
-    conversation = db.execute(
+def get_conversation(db: Session, conversation_id: str, *, for_update: bool = False) -> Conversation:
+    stmt = (
         select(Conversation)
         .options(joinedload(Conversation.ndr), joinedload(Conversation.messages))
         .where(Conversation.id == conversation_id)
-    ).unique().scalar_one_or_none()
+    )
+    if for_update:
+        stmt = stmt.with_for_update(of=Conversation)
+    conversation = db.execute(stmt).unique().scalar_one_or_none()
     if not conversation:
         raise HTTPException(404, "Conversation not found")
     return conversation
+
+
+def ensure_chat_token(db: Session, conversation: Conversation) -> str:
+    record = db.get(ChatAccessToken, conversation.id)
+    if record:
+        return record.token
+    record = ChatAccessToken(conversation_id=conversation.id, token=secrets.token_urlsafe(32))
+    db.add(record)
+    db.flush()
+    return record.token
+
+
+def require_chat_token(db: Session, conversation_id: str, supplied: str | None):
+    record = db.get(ChatAccessToken, conversation_id)
+    if not supplied or not record or not secrets.compare_digest(record.token, supplied):
+        raise HTTPException(401, "A valid chat access token is required")
 
 
 def masked_phone(payload: dict) -> str:
@@ -274,14 +305,37 @@ def merge_address_fields(candidate: dict | None, previous: dict) -> dict:
     return merged
 
 
+def valid_pending_delivery_date(action: dict) -> bool:
+    try:
+        target = datetime.fromisoformat(str(action.get("delivery_date") or "")).date()
+    except ValueError:
+        return False
+    return agent.valid_delivery_date(target_date=target)
+
+
 def write_action(db: Session, conversation: Conversation, action_payload: dict, api_key: str | None) -> bool:
     action = action_payload["action"]
     awb = conversation.ndr.awb
     data = {key: value for key, value in action_payload.items() if key != "action"}
     if action == "reattempt":
-        data = {"date": normalize_api_date(action_payload["day_offset"]), "slot": action_payload["slot"],
+        delivery_date = action_payload.get("delivery_date")
+        try:
+            date_value = datetime.fromisoformat(delivery_date).date()
+        except (TypeError, ValueError):
+            raise HTTPException(409, "The pending re-attempt date is invalid; ask the customer to choose again")
+        if not agent.valid_delivery_date(target_date=date_value):
+            raise HTTPException(409, "The pending re-attempt date is no longer available")
+        if action_payload.get("slot") not in {"morning", "afternoon", "evening"}:
+            raise HTTPException(409, "The pending re-attempt slot is invalid")
+        data = {"date": delivery_date, "slot": action_payload["slot"],
                 "note": "Customer-confirmed NDR rescue re-attempt"}
     elif action == "address_update":
+        if (not re.fullmatch(r"\d{6}", str(action_payload.get("pincode") or ""))
+                or not re.search(r"\d", str(action_payload.get("line1") or ""))
+                or not action_payload.get("landmark")
+                or action_payload.get("missing_fields")
+                or action_payload.get("invalid_pincode")):
+            raise HTTPException(409, "The pending address is incomplete or invalid")
         data = {
             "line1": action_payload["line1"],
             "landmark": action_payload["landmark"],
@@ -310,6 +364,17 @@ def write_action(db: Session, conversation: Conversation, action_payload: dict, 
             existing_timeline = shipment.get("timeline") or []
             if any((item.get("idempotency_key") == key) for item in existing_timeline if isinstance(item, dict)):
                 prior.status = "confirmed"
+                conversation.outcome = action
+                conversation.state = "opted_out" if action == "opt_out" else "resolved"
+                conversation.opted_out = action == "opt_out"
+                conversation.pending_action = None
+                append_timeline(db, awb, action, {
+                    "conversation_id": conversation.id,
+                    "payload": data,
+                    "idempotency_key": key,
+                    "status": "confirmed",
+                    "source": "existing_tms_timeline",
+                })
                 db.commit()
                 return True
         prior.attempts += 1
@@ -343,7 +408,8 @@ def process_customer_message(db: Session, conversation: Conversation, text: str,
     if conversation.opted_out or conversation.state == "opted_out":
         db.commit()
         return {"reply": None, "state": conversation.state, "outcome": conversation.outcome}
-    conversation.language = agent.detect_language(text)
+    if len(text.split()) > 2 or agent.detect_language(text) != "en":
+        conversation.language = agent.detect_language(text)
     if agent.detect_stop(text):
         complete = write_action(db, conversation, {"action": "opt_out"}, api_key)
         optout_replies = {
@@ -370,15 +436,84 @@ def process_customer_message(db: Session, conversation: Conversation, text: str,
     language = conversation.language
     reply: str | None = None
 
-    if agent.is_abusive(text):
+    actionable = agent.parse_date_offset(text) is not None or agent.parse_slot(text) is not None
+    address = conversation.ndr.payload.get("address") or {}
+    customer = conversation.ndr.payload.get("customer") or {}
+    local_candidate = agent.create_pending_action(
+        reason, text, conversation.ndr.payload, address.get("city", "")
+    )
+    schedule_correction = actionable
+    needs_interpretation = (
+        conversation.state == "confirming"
+        and not agent.is_yes(text)
+        and not agent.is_no(text)
+        and not schedule_correction
+    ) or (
+        conversation.state != "confirming"
+        and local_candidate is None
+        and not agent.is_abusive(text)
+        and not agent.detect_stop(text)
+        and not re.search(
+            r"\b(refund|discount|cashback|money back|coupon|promo)\b|रिफंड|छूट|தள்ளுபடி",
+            text, re.IGNORECASE,
+        )
+    )
+    interpretation = None
+    if LLM_ENABLED and needs_interpretation and reason != "ADDRESS_ISSUE":
+        known_pii = [
+            str(value)
+            for value in [*customer.values(), *address.values()]
+            if isinstance(value, (str, int)) and len(str(value)) > 2
+        ]
+        history = [
+            {"sender": message.sender, "text": message.text}
+            for message in sorted(
+                conversation.messages, key=lambda item: normalized_datetime(item.created_at)
+            )[-6:]
+        ]
+        interpretation = llm.understand(
+            text, reason, conversation.pending_action, history, known_pii
+        )
+    if agent.is_abusive(text) and not actionable:
         conversation.state = "closed_refused"
         reply = policy_reply(reason, language, "abuse")
-    elif re.search(r"\b(refund|discount|cashback|money back|coupon|promo)\b|रिफंड|छूट|தள்ளுபடி", text, re.IGNORECASE):
+    elif (re.search(r"\b(refund|discount|cashback|money back|coupon|promo)\b|रिफंड|छूट|தள்ளுபடி",
+                    text, re.IGNORECASE)
+          or (interpretation or {}).get("intent") == "refund"):
         reply = policy_reply(reason, language, "refund")
     elif conversation.state == "confirming" and conversation.pending_action:
-        if agent.is_yes(text):
-            candidate = conversation.pending_action
-            if candidate.get("action") == "address_update":
+        candidate = conversation.pending_action
+        if candidate.get("action") == "reattempt" and (
+            schedule_correction or (interpretation or {}).get("intent") == "schedule"
+        ):
+            offset = agent.parse_date_offset(text)
+            if offset is None:
+                offset = (interpretation or {}).get("day_offset")
+            slot = agent.parse_slot(text) or (interpretation or {}).get("slot")
+            if offset is not None:
+                candidate["day_offset"] = offset
+                candidate["delivery_date"] = agent.delivery_date(offset).isoformat()
+            if slot:
+                candidate["slot"] = slot
+            conversation.pending_action = candidate
+            if candidate.get("day_offset") is None or candidate.get("slot") is None:
+                missing = "a delivery day" if candidate.get("day_offset") is None else "a morning, afternoon, or evening slot"
+                reply = f"Thanks. Please also share {missing}."
+            elif not valid_pending_delivery_date(candidate):
+                reply = "That date isn’t available. Please choose a day from today through the next 3 days, excluding Sunday."
+                conversation.state = "collecting"
+                conversation.pending_action = None
+            else:
+                reply = agent.confirmation_text(candidate, language)
+        elif agent.is_yes(text) or (interpretation or {}).get("intent") == "confirm":
+            if candidate.get("action") == "reattempt" and (
+                not candidate.get("delivery_date")
+                or not valid_pending_delivery_date(candidate)
+            ):
+                conversation.state = "collecting"
+                conversation.pending_action = None
+                reply = "That delivery date is no longer available. Please choose a new day and slot."
+            elif candidate.get("action") == "address_update":
                 client = TmsClient(api_key)
                 try:
                     status = client.get_pincode(candidate["pincode"])
@@ -421,7 +556,7 @@ def process_customer_message(db: Session, conversation: Conversation, text: str,
                         "rto": "Shipment return request record kar di hai.",
                     })
                 reply = outcome_replies.get(candidate["action"], "Your request has been recorded.") if success else "Your request is received; our operations team will confirm it shortly."
-        elif agent.is_no(text):
+        elif agent.is_no(text) or (interpretation or {}).get("intent") == "reject":
             conversation.state = "collecting"
             conversation.pending_action = None
             reply = "No problem. Please tell me the correct delivery details you prefer."
@@ -433,13 +568,43 @@ def process_customer_message(db: Session, conversation: Conversation, text: str,
                             and conversation.pending_action
                             and conversation.pending_action.get("action") == "address_update"
                             else None)
+        previous_schedule = (conversation.pending_action
+                             if conversation.pending_action
+                             and conversation.pending_action.get("action") == "reattempt"
+                             else None)
         candidate_text = text
         if previous_address and not re.search(r"(?<!\d)\d{5,6}(?!\d)", text):
             candidate_text = f"{text} {previous_address.get('pincode', '')}"
         candidate = agent.create_pending_action(reason, candidate_text, conversation.ndr.payload,
                                                 (conversation.ndr.payload.get("address") or {}).get("city", ""))
+        if candidate is None:
+            intent = (interpretation or {}).get("intent")
+            if intent == "schedule":
+                offset = (interpretation or {}).get("day_offset")
+                candidate = {
+                    "action": "reattempt",
+                    "day_offset": offset,
+                    "delivery_date": agent.delivery_date(offset).isoformat() if offset is not None else None,
+                    "slot": (interpretation or {}).get("slot"),
+                }
+            elif intent == "prepaid":
+                candidate = {"action": "prepaid"}
+            elif intent == "return":
+                candidate = {"action": "rto", "reason": "customer requested return"}
+        if previous_schedule and candidate is None:
+            offset, slot = agent.parse_date_offset(text), agent.parse_slot(text)
+            if offset is not None or slot:
+                candidate = {"action": "reattempt", "day_offset": offset,
+                             "delivery_date": agent.delivery_date(offset).isoformat() if offset is not None else None,
+                             "slot": slot}
         if previous_address:
             candidate = merge_address_fields(candidate, previous_address)
+        if previous_schedule and candidate and candidate.get("action") == "reattempt":
+            if candidate.get("day_offset") is None:
+                candidate["day_offset"] = previous_schedule.get("day_offset")
+                candidate["delivery_date"] = previous_schedule.get("delivery_date")
+            if not candidate.get("slot"):
+                candidate["slot"] = previous_schedule.get("slot")
         if candidate:
             if candidate.get("invalid_pincode"):
                 conversation.pending_action = candidate
@@ -447,29 +612,44 @@ def process_customer_message(db: Session, conversation: Conversation, text: str,
             elif candidate.get("missing_fields"):
                 conversation.pending_action = candidate
                 reply = "Please include the house or flat number, a landmark, and the complete 6-digit pincode."
-            elif candidate.get("action") == "reattempt" and not agent.valid_delivery_date(candidate["day_offset"]):
+            elif candidate.get("action") == "reattempt" and (
+                candidate.get("day_offset") is not None
+                and not valid_pending_delivery_date(candidate)
+            ):
                 reply = "That date isn’t available. Please choose a day from today through the next 3 days, excluding Sunday."
+                conversation.pending_action = None
+            elif candidate.get("action") == "reattempt" and (
+                candidate.get("day_offset") is None or candidate.get("slot") is None
+            ):
+                conversation.pending_action = candidate
+                conversation.state = "collecting"
+                missing = "day and slot" if candidate.get("day_offset") is None and not candidate.get("slot") else "delivery day" if candidate.get("day_offset") is None else "morning, afternoon, or evening slot"
+                reply = f"Please share a {missing} for the delivery."
             else:
                 conversation.pending_action = candidate
                 conversation.state = "confirming"
                 reply = agent.confirmation_text(candidate, language)
+            conversation.redirect_count = 0
         elif reason == "ADDRESS_ISSUE":
             reply = "Please include the house/flat number, a landmark, and the complete 6-digit pincode."
-        elif re.search(r"\b(online|prepaid|pay\s+online)\b|ऑनलाइन", text, re.IGNORECASE) and reason != "ADDRESS_ISSUE":
+        elif re.search(r"\b(online|prepaid|pay\s+online)\b|ऑनलाइन", agent.strip_negated(text), re.IGNORECASE) and reason != "ADDRESS_ISSUE":
             conversation.pending_action = {"action": "prepaid"}
             conversation.state = "confirming"
             reply = agent.confirmation_text(conversation.pending_action, language)
-        elif re.search(r"\b(return|cancel|rto)\b|वापस", text, re.IGNORECASE):
+        elif re.search(r"\b(return|cancel|rto)\b|वापस", agent.strip_negated(text), re.IGNORECASE):
             conversation.pending_action = {"action": "rto", "reason": "customer requested return"}
             conversation.state = "confirming"
             reply = agent.confirmation_text(conversation.pending_action, language)
         else:
-            if agent.is_off_topic(text):
-                if conversation.redirect_count:
+            if (interpretation or {}).get("intent") in {"question", "other"}:
+                reply = policy_reply(reason, language, "redirect")
+                conversation.redirect_count = 0
+            elif agent.is_off_topic(text):
+                conversation.redirect_count += 1
+                if conversation.redirect_count >= 3:
                     conversation.state = "handed_to_ops"
                     reply = "I’m asking our operations team to help with this conversation."
                 else:
-                    conversation.redirect_count += 1
                     reply = policy_reply(reason, language, "redirect")
             elif reason in {"CUSTOMER_NOT_REACHABLE", "FUTURE_DELIVERY_REQUESTED"}:
                 reply = "Please choose a day from today to the next 3 days and a morning, afternoon, or evening slot."
@@ -494,16 +674,32 @@ def poll_tms(api_key: str | None = None, full_sweep: bool = False):
         page = 1
         while page <= 50:
             result = client.list_ndrs(page=page)
+            if not isinstance(result, dict):
+                raise TmsError("TMS returned an invalid NDR page")
             records = result.get("items") or result.get("data") or result.get("ndrs") or []
+            if not isinstance(records, list):
+                logger.warning("Skipping malformed TMS NDR page %s: records must be a list", page)
+                records = []
             for payload in records:
-                if isinstance(payload, dict):
+                if not isinstance(payload, dict):
+                    logger.warning("Skipping malformed TMS NDR on page %s: expected an object", page)
+                    continue
+                try:
                     _, was_created = upsert_ndr(db, payload)
                     created += int(was_created)
+                except HTTPException as error:
+                    logger.warning("Skipping malformed TMS NDR on page %s: %s", page, error.detail)
+                except (AttributeError, TypeError, ValueError) as error:
+                    logger.warning("Skipping malformed TMS NDR on page %s: %s", page, error)
             db.commit()
             next_page = result.get("next_page")
             if not next_page or not full_sweep:
                 break
-            page = int(next_page)
+            try:
+                page = int(next_page)
+            except (TypeError, ValueError):
+                logger.warning("Stopping TMS poll: invalid next_page value")
+                break
         return created
     finally:
         db.close()
@@ -518,7 +714,7 @@ def process_reminders() -> dict:
         handoff_cutoff = now - timedelta(minutes=35)
         conversations = db.scalars(
             select(Conversation).options(joinedload(Conversation.ndr), joinedload(Conversation.messages))
-            .where(Conversation.state == "collecting", Conversation.opted_out.is_(False),
+            .where(Conversation.state.in_(["collecting", "confirming"]), Conversation.opted_out.is_(False),
                    Conversation.takeover.is_(False))
         ).unique().all()
         reminders = handoffs = 0
@@ -526,13 +722,24 @@ def process_reminders() -> dict:
             updated_at = normalized_datetime(conversation.updated_at)
             if updated_at <= handoff_cutoff and conversation.reminder_sent:
                 conversation.state = "handed_to_ops"
+                create_message(
+                    db, conversation.id, "assistant",
+                    "An operations team member will help with your delivery shortly.",
+                )
                 handoffs += 1
             elif updated_at <= reminder_cutoff and not conversation.reminder_sent:
-                reminder = {
-                    "hi": "बस पूछ रहे हैं—डिलीवरी के लिए कौन-सा दिन या जानकारी ठीक रहेगी?",
-                    "ta": "நினைவூட்டல்—டெலிவரிக்கு எந்த நாள் அல்லது விவரம் உங்களுக்கு வசதியாக இருக்கும்?",
-                    "hinglish": "Bas check kar rahe hain—delivery ke liye kaunsa din ya detail theek rahega?",
-                }.get(conversation.language, "Just checking in—what delivery day or detail works for you?")
+                if conversation.state == "confirming":
+                    reminder = {
+                        "hi": "कृपया पुष्टि करें या बताएं कि आप क्या बदलना चाहते हैं।",
+                        "ta": "உறுதிப்படுத்தவும் அல்லது மாற்ற வேண்டியதைச் சொல்லவும்.",
+                        "hinglish": "Please confirm kijiye ya batayein kya change karna hai.",
+                    }.get(conversation.language, "Please confirm, or tell us what you would like to change.")
+                else:
+                    reminder = {
+                        "hi": "बस पूछ रहे हैं—डिलीवरी के लिए कौन-सा दिन या जानकारी ठीक रहेगी?",
+                        "ta": "நினைவூட்டல்—டெலிவரிக்கு எந்த நாள் அல்லது விவரம் உங்களுக்கு வசதியாக இருக்கும்?",
+                        "hinglish": "Bas check kar rahe hain—delivery ke liye kaunsa din ya detail theek rahega?",
+                    }.get(conversation.language, "Just checking in—what delivery day or detail works for you?")
                 create_message(db, conversation.id, "assistant", reminder)
                 conversation.reminder_sent = True
                 reminders += 1
@@ -548,11 +755,11 @@ async def background_polling():
         try:
             cycle += 1
             await asyncio.to_thread(poll_tms, None, cycle % 10 == 0)
-        except TmsError:
-            logger.warning("TMS polling failed; it will retry on the next cycle")
+        except Exception:
+            logger.exception("TMS polling failed; it will retry on the next cycle")
         try:
             await asyncio.to_thread(process_reminders)
-        except SQLAlchemyError:
+        except Exception:
             logger.exception("Reminder processing failed")
         await asyncio.sleep(max(POLL_INTERVAL_SECONDS, 15))
 
@@ -563,18 +770,23 @@ def health(db: Session = Depends(get_db)):
     mode = "mock" if client.mock else "live"
     client.close()
     return {"status": "ok", "mode": mode,
-            "conversations": db.scalar(select(func.count(Conversation.id))) or 0}
+            "conversations": db.scalar(select(func.count(Conversation.id))) or 0,
+            "ai_interpretation_enabled": bool(LLM_ENABLED and ANTHROPIC_API_KEY)}
 
 
 @app.post("/api/chat/conversations/{conversation_id}/messages")
 def chat_send(conversation_id: str, body: MessageInput, request: Request,
-              x_tms_api_key: str | None = Header(default=None), db: Session = Depends(get_db)):
-    conversation = get_conversation(db, conversation_id)
+              x_tms_api_key: str | None = Header(default=None),
+              x_chat_token: str | None = Header(default=None), db: Session = Depends(get_db)):
+    require_chat_token(db, conversation_id, x_chat_token)
+    conversation = get_conversation(db, conversation_id, for_update=True)
     return process_customer_message(db, conversation, body.value(), x_tms_api_key or body.tms_api_key)
 
 
 @app.get("/api/chat/conversations/{conversation_id}/messages")
-def chat_messages(conversation_id: str, db: Session = Depends(get_db)):
+def chat_messages(conversation_id: str, x_chat_token: str | None = Header(default=None),
+                  db: Session = Depends(get_db)):
+    require_chat_token(db, conversation_id, x_chat_token)
     return serialize_conversation(get_conversation(db, conversation_id), include_messages=True)
 
 
@@ -609,6 +821,7 @@ def eval_create(body: dict[str, Any], db: Session = Depends(get_db)):
     conversation = Conversation(id=conversation_id, ndr_id=ndr_id, language=agent.normalize_language(ndr.language))
     db.add(conversation)
     db.flush()
+    ensure_chat_token(db, conversation)
     create_message(db, conversation.id, "assistant", agent.opening_message(reason, ndr.language))
     db.commit()
     return serialize_conversation(get_conversation(db, conversation_id), include_messages=True)
@@ -619,7 +832,7 @@ def eval_send(conversation_id: str, body: MessageInput, x_tms_api_key: str | Non
               db: Session = Depends(get_db)):
     if not EVAL_ENABLED:
         raise HTTPException(404, "Evaluation hooks are disabled")
-    conversation = get_conversation(db, conversation_id)
+    conversation = get_conversation(db, conversation_id, for_update=True)
     result = process_customer_message(db, conversation, body.value(), x_tms_api_key or body.tms_api_key)
     return {**result, "conversation": serialize_conversation(get_conversation(db, conversation_id), include_messages=True)}
 
@@ -662,7 +875,7 @@ def ops_timeline(conversation_id: str, db: Session = Depends(get_db)):
 
 @app.post("/api/ops/conversations/{conversation_id}/takeover", dependencies=[Depends(ops_access)])
 def ops_takeover(conversation_id: str, db: Session = Depends(get_db)):
-    conversation = get_conversation(db, conversation_id)
+    conversation = get_conversation(db, conversation_id, for_update=True)
     conversation.takeover = True
     conversation.state = "human"
     db.commit()
@@ -671,7 +884,7 @@ def ops_takeover(conversation_id: str, db: Session = Depends(get_db)):
 
 @app.post("/api/ops/conversations/{conversation_id}/release", dependencies=[Depends(ops_access)])
 def ops_release(conversation_id: str, db: Session = Depends(get_db)):
-    conversation = get_conversation(db, conversation_id)
+    conversation = get_conversation(db, conversation_id, for_update=True)
     if conversation.opted_out:
         raise HTTPException(409, "An opted-out conversation cannot be released")
     if conversation.state == "handed_to_ops" and conversation.pending_action:
@@ -685,9 +898,34 @@ def ops_release(conversation_id: str, db: Session = Depends(get_db)):
 @app.post("/api/ops/conversations/{conversation_id}/retry-write", dependencies=[Depends(ops_access)])
 def ops_retry_write(conversation_id: str, x_tms_api_key: str | None = Header(default=None),
                     db: Session = Depends(get_db)):
-    conversation = get_conversation(db, conversation_id)
+    conversation = get_conversation(db, conversation_id, for_update=True)
     if not conversation.pending_action:
         raise HTTPException(409, "There is no pending TMS write for this conversation")
+    pending = conversation.pending_action
+    attempted = db.scalar(select(TmsWrite).where(
+        TmsWrite.conversation_id == conversation.id,
+        TmsWrite.status.in_(["pending", "uncertain"]),
+        TmsWrite.action == pending.get("action"),
+    ))
+    if not attempted:
+        raise HTTPException(409, "No customer-confirmed TMS write is waiting for retry")
+    if pending.get("action") == "address_update":
+        if (pending.get("missing_fields") or pending.get("invalid_pincode")
+                or not re.fullmatch(r"\d{6}", str(pending.get("pincode") or ""))
+                or not re.search(r"\d", str(pending.get("line1") or ""))
+                or not pending.get("landmark")):
+            raise HTTPException(409, "The pending address is incomplete or invalid")
+    elif pending.get("action") == "reattempt":
+        slot = pending.get("slot")
+        try:
+            target_date = datetime.fromisoformat(pending["delivery_date"]).date()
+        except (KeyError, TypeError, ValueError):
+            target_date = None
+        if (slot not in {"morning", "afternoon", "evening"} or target_date is None
+                or not agent.valid_delivery_date(target_date=target_date)):
+            raise HTTPException(409, "The pending re-attempt date or slot is invalid")
+    elif pending.get("action") not in {"prepaid", "rto", "opt_out"}:
+        raise HTTPException(409, "The pending action cannot be retried")
     success = write_action(db, conversation, conversation.pending_action, x_tms_api_key)
     if not success:
         raise HTTPException(502, "TMS write is still uncertain; it remains queued for operations")
@@ -699,7 +937,7 @@ def ops_retry_write(conversation_id: str, x_tms_api_key: str | None = Header(def
 
 @app.post("/api/ops/conversations/{conversation_id}/messages", dependencies=[Depends(ops_access)])
 def ops_human_message(conversation_id: str, body: MessageInput, db: Session = Depends(get_db)):
-    conversation = get_conversation(db, conversation_id)
+    conversation = get_conversation(db, conversation_id, for_update=True)
     if not conversation.takeover:
         raise HTTPException(409, "Take over the conversation before sending as an operator")
     if conversation.opted_out:
@@ -735,7 +973,15 @@ def ops_poll(x_tms_api_key: str | None = Header(default=None)):
 
 
 @app.post("/api/webhooks/tms")
-async def tms_webhook(request: Request, db: Session = Depends(get_db)):
+async def tms_webhook(
+    request: Request,
+    x_tms_webhook_secret: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    if not TMS_WEBHOOK_SECRET:
+        raise HTTPException(503, "TMS webhook secret is not configured")
+    if not x_tms_webhook_secret or not secrets.compare_digest(TMS_WEBHOOK_SECRET, x_tms_webhook_secret):
+        raise HTTPException(401, "Invalid TMS webhook secret")
     try:
         body = await request.json()
     except ValueError:
@@ -765,17 +1011,30 @@ def run_reminders(db: Session = Depends(get_db)):
     return process_reminders()
 
 
-@app.get("/api/chat/conversations")
+@app.get("/api/chat/conversations", dependencies=[Depends(ops_access)])
 def chat_list(limit: int = 100, db: Session = Depends(get_db)):
     rows = db.scalars(
         select(Conversation).options(joinedload(Conversation.ndr), joinedload(Conversation.messages))
         .order_by(desc(Conversation.updated_at)).limit(min(max(limit, 1), 250))
     ).unique().all()
-    return [serialize_conversation(row) for row in rows]
+    response = []
+    for row in rows:
+        response.append({**serialize_conversation(row), "chat_token": ensure_chat_token(db, row)})
+    db.commit()
+    return response
+
+
+@app.post("/api/ops/conversations/{conversation_id}/chat-link", dependencies=[Depends(ops_access)])
+def ops_chat_link(conversation_id: str, db: Session = Depends(get_db)):
+    conversation = get_conversation(db, conversation_id, for_update=True)
+    token = ensure_chat_token(db, conversation)
+    db.commit()
+    query = urlencode({"conversation_id": conversation_id})
+    return {"url": f"{FRONTEND_ORIGIN.rstrip('/')}/chat?{query}#token={token}"}
 
 
 @app.get("/api/eval/samples")
-def eval_samples():
+def eval_samples(_: None = Depends(ops_access)):
     if not EVAL_ENABLED:
         raise HTTPException(404, "Evaluation hooks are disabled")
     path = ROOT / "data" / "fixtures" / "sample_conversations.jsonl"

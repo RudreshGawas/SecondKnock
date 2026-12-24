@@ -1,6 +1,6 @@
 import re
 import unicodedata
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -55,10 +55,20 @@ STOP_RE = re.compile(
     r"bhejna\s+band\s+karo|बंद\s+करो)\s*[.!।]?\s*$",
     re.IGNORECASE,
 )
+NEGATED_RE = re.compile(
+    r"\b(?:don'?t|do\s+not|doesn'?t|does\s+not|not)\s+"
+    r"(?:want(?:\s+to)?\s+)?(?:return|cancel|pay(?:\s+online)?|online|prepaid)\b",
+    re.IGNORECASE,
+)
+
+
+def strip_negated(text: str) -> str:
+    return NEGATED_RE.sub(" ", (text or "").replace("’", "'"))
 
 
 def detect_stop(text: str) -> bool:
-    return bool(STOP_RE.fullmatch(text or ""))
+    normalized = re.sub(r"(?i)\b(?:please|pls)\b", " ", text or "").strip()
+    return bool(STOP_RE.fullmatch(normalized))
 
 
 def is_abusive(text: str) -> bool:
@@ -107,7 +117,7 @@ def detect_language(text: str) -> str:
 
 
 def is_off_topic(text: str) -> bool:
-    low = unicodedata.normalize("NFKC", text or "").lower()
+    low = unicodedata.normalize("NFKC", strip_negated(text)).lower()
     if re.search(r"\b(match|cricket|football|movie|weather|politics)\b", low):
         return True
     if parse_date_offset(low) is not None or parse_slot(low) is not None:
@@ -138,6 +148,13 @@ def parse_date_offset(text: str) -> int | None:
     for offset, pattern in patterns:
         if re.search(pattern, low):
             return offset
+    weekdays = {
+        "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
+        "friday": 4, "saturday": 5, "sunday": 6,
+    }
+    weekday_match = re.search(r"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b", low)
+    if weekday_match:
+        return (weekdays[weekday_match.group(1)] - today_ist().weekday()) % 7
     match = re.search(r"\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b", low)
     if match:
         day, month, year = int(match.group(1)), int(match.group(2)), match.group(3)
@@ -169,13 +186,36 @@ def parse_date_offset(text: str) -> int | None:
     return None
 
 
-def valid_delivery_date(offset: int) -> bool:
-    target = today_ist() + timedelta(days=offset)
-    return 0 <= offset <= 3 and target.weekday() != 6
+def delivery_date(offset: int) -> date:
+    return today_ist() + timedelta(days=offset)
+
+
+def valid_delivery_date(offset: int | None = None, *, target_date: date | None = None) -> bool:
+    target = target_date if target_date is not None else delivery_date(offset if offset is not None else -1)
+    days_from_today = (target - today_ist()).days
+    return 0 <= days_from_today <= 3 and target.weekday() != 6
 
 
 def parse_slot(text: str) -> str | None:
     low = unicodedata.normalize("NFKC", text or "").lower()
+    time_match = re.search(r"\b(\d{1,2})(?::([0-5]\d))?\s*(am|pm)\b", low)
+    if time_match:
+        hour = int(time_match.group(1)) % 12
+        if time_match.group(3) == "pm":
+            hour += 12
+        if 5 <= hour < 12:
+            return "morning"
+        if 12 <= hour < 17:
+            return "afternoon"
+        return "evening"
+    time_24h_match = re.search(r"\b(?:at\s*)?([01]?\d|2[0-3]):([0-5]\d)\b", low)
+    if time_24h_match:
+        hour = int(time_24h_match.group(1))
+        if 5 <= hour < 12:
+            return "morning"
+        if 12 <= hour < 17:
+            return "afternoon"
+        return "evening"
     if re.search(r"\b(morning|subah)\b|सुबह|காலை", low):
         return "morning"
     if re.search(r"\b(afternoon|dopahar)\b|दोपहर|பிற்பகல்|மதியம்|நண்பகல்", low):
@@ -187,6 +227,7 @@ def parse_slot(text: str) -> str | None:
 
 def is_yes(text: str) -> bool:
     low = unicodedata.normalize("NFKC", (text or "").strip().lower())
+    low = re.sub(r"\b(?:please|pls|thanks|thank you)\b", "", low).strip(" ,.!।")
     return low in YES_WORDS or bool(re.fullmatch(
         r"(?:yes|yeah|correct|confirm|ok(?:ay)?|haan|han|ha|sahi|theek|ji|हाँ|हां|सही|ठीक|ஆம்|சரி|ஆமாம்)(?:[\s,]+(?:correct|sahi|hai|है|हां|हाँ|सही|ஆம்|சரி))*[.!। ]*",
         low,
@@ -207,7 +248,10 @@ def parse_address(text: str) -> dict | None:
     cleaned = re.sub(r"(?i)\b(?:pincode|pin code|postal code)\b|पिनकोड|பின்கோடு", "", cleaned).strip(" ,.-")
     cleaned = re.sub(r"(?i)^(?:the\s+)?address\s+(?:is\s+)?(?:wrong|correct|galat)\s*[:,-]?\s*", "", cleaned)
     landmark = ""
-    landmark_match = re.search(r"(?i)(?:near|landmark|पास में|பக்கத்தில்)\s+(.+)$", cleaned)
+    landmark_match = re.search(
+        r"(?i)(?:near|landmark|opposite|opp\.?|behind|beside|next to|पास में|பக்கத்தில்)\s+(.+)$",
+        cleaned,
+    )
     if landmark_match:
         landmark = landmark_match.group(1).strip(" ,.")
         cleaned = cleaned[:landmark_match.start()].strip(" ,.")
@@ -231,7 +275,17 @@ def parse_address(text: str) -> dict | None:
 
 
 def create_pending_action(reason: str, text: str, shipment: dict, city: str) -> dict | None:
-    low = unicodedata.normalize("NFKC", text or "").lower()
+    low = unicodedata.normalize("NFKC", strip_negated(text)).lower()
+
+    def reattempt_action() -> dict:
+        offset = parse_date_offset(text)
+        return {
+            "action": "reattempt",
+            "day_offset": offset,
+            "delivery_date": delivery_date(offset).isoformat() if offset is not None else None,
+            "slot": parse_slot(text),
+        }
+
     if reason == "ADDRESS_ISSUE":
         address = parse_address(text)
         if not address:
@@ -250,11 +304,11 @@ def create_pending_action(reason: str, text: str, shipment: dict, city: str) -> 
             return {"action": "rto", "reason": "customer confirmed they did not order"}
         if any(phrase in low for phrase in ("yes", "haan", "han", "sahi", "chahiye", "want it",
                                              "deliver", "लेना", "चाहिए", "ஆம்", "வேண்டும்")):
-            offset = parse_date_offset(text)
-            slot = parse_slot(text)
-            if offset is not None and slot:
-                return {"action": "reattempt", "day_offset": offset, "slot": slot}
-            return None
+            return reattempt_action()
+        offset = parse_date_offset(text)
+        slot = parse_slot(text)
+        if offset is not None or slot:
+            return reattempt_action()
         return None
     if reason == "COD_NOT_READY":
         if any(phrase in low for phrase in ("online", "prepaid", "pay online", "digital", "upi",
@@ -263,28 +317,30 @@ def create_pending_action(reason: str, text: str, shipment: dict, city: str) -> 
             return {"action": "prepaid"}
         offset = parse_date_offset(text)
         slot = parse_slot(text)
-        if offset is not None and slot:
-            return {"action": "reattempt", "day_offset": offset, "slot": slot}
+        if offset is not None or slot:
+            return reattempt_action()
         return None
     offset = parse_date_offset(text)
     slot = parse_slot(text)
-    if offset is not None and slot:
-        return {"action": "reattempt", "day_offset": offset, "slot": slot}
+    if offset is not None or slot:
+        return reattempt_action()
     return None
 
 
 def confirmation_text(action: dict, language: str) -> str:
     if action.get("action") == "reattempt":
-        day = ["today", "tomorrow", "the day after tomorrow", "in three days"][action["day_offset"]]
+        target = date.fromisoformat(action["delivery_date"]) if action.get("delivery_date") else delivery_date(action["day_offset"])
+        days = (target - today_ist()).days
+        day = ["today", "tomorrow", "the day after tomorrow", "in three days"][days]
         text = f"Please confirm: should we try delivery {day} in the {action['slot']}?"
         if language == "ta":
             tamil_days = ["இன்று", "நாளை", "நாளை மறுநாள்", "மூன்று நாட்களில்"]
             tamil_slots = {"morning": "காலை", "afternoon": "மதியம்", "evening": "மாலை"}
-            return f"உறுதிப்படுத்தவும்: {tamil_days[action['day_offset']]} {tamil_slots[action['slot']]} நேரத்தில் மீண்டும் டெலிவரி செய்யலாமா?"
+            return f"உறுதிப்படுத்தவும்: {tamil_days[days]} {tamil_slots[action['slot']]} நேரத்தில் மீண்டும் டெலிவரி செய்யலாமா?"
         if language == "hi":
             hindi_days = ["आज", "कल", "परसों", "तीन दिन बाद"]
             hindi_slots = {"morning": "सुबह", "afternoon": "दोपहर", "evening": "शाम"}
-            return f"कृपया पुष्टि करें: क्या हम {hindi_days[action['day_offset']]} {hindi_slots[action['slot']]} में दोबारा डिलीवरी करें?"
+            return f"कृपया पुष्टि करें: क्या हम {hindi_days[days]} {hindi_slots[action['slot']]} में दोबारा डिलीवरी करें?"
         if language == "hinglish":
             return f"Confirm kijiye: {day} {action['slot']} mein delivery dobara try karein?"
         return text

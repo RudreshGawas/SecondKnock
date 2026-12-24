@@ -61,3 +61,24 @@ def test_rate_limit_honors_retry_after(monkeypatch):
     client.list_ndrs()
     assert delays == [3.0]
     assert len(fake.calls) == 2
+
+
+def test_transport_errors_are_retried_and_reported_as_tms_errors(monkeypatch):
+    class UnreachableClient:
+        def request(self, method, url, **kwargs):
+            raise tms.httpx.ConnectError(
+                "connection refused",
+                request=tms.httpx.Request(method, url),
+            )
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(tms.httpx, "Client", lambda timeout: UnreachableClient())
+    monkeypatch.setattr(tms._limiter, "wait", lambda api_key: None)
+    monkeypatch.setattr(tms.time, "sleep", lambda delay: None)
+    client = TmsClient("test-key")
+    client.base_url = "https://tms.invalid"
+    client.mock = False
+    with pytest.raises(TmsError, match="unreachable after retries"):
+        client.list_ndrs()

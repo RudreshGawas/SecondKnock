@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   Activity, ArrowDown, ArrowLeft, ArrowUpRight, Bot, Check, ChevronDown, CircleHelp,
   Clock3, Headset, MessageCircle, MoreHorizontal, PackageCheck, Search,
@@ -12,7 +12,8 @@ type Conversation = {
   id: string; ndr_id: string; awb: string; brand: string; reason_code: string;
   state: string; language: string; outcome?: string | null; pending_action?: Record<string, unknown> | null; opted_out: boolean;
   takeover: boolean; customer_name: string; phone_masked: string; city: string;
-  created_at: string; updated_at: string; messages_count: number; last_message?: string; messages?: Message[];
+  created_at: string; updated_at: string; messages_count: number; last_message?: string;
+  messages?: Message[]; chat_token?: string;
 };
 type Metrics = {
   total: number; resolved: number; rescued: number; active: number; opt_outs: number;
@@ -29,6 +30,10 @@ const reasonLabels: Record<string, string> = {
 
 const when = (date: string) => new Date(date).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" });
 const humanize = (value: string) => value.replaceAll("_", " ").toLowerCase().replace(/^\w/, (c) => c.toUpperCase());
+const sharedChatParams = new URLSearchParams(window.location.search);
+const sharedTokenParams = new URLSearchParams(window.location.hash.slice(1));
+const sharedConversationId = sharedChatParams.get("conversation_id") || "";
+const sharedChatToken = sharedTokenParams.get("token") || "";
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
@@ -53,6 +58,7 @@ function App() {
   const [timeline, setTimeline] = useState<TimelineEntry[]>([]);
   const [detailView, setDetailView] = useState<"chat" | "timeline">("chat");
   const [tmsMode, setTmsMode] = useState("checking");
+  const [aiInterpretationEnabled, setAiInterpretationEnabled] = useState(false);
   const [metrics, setMetrics] = useState<Metrics | null>(null);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("active");
@@ -63,6 +69,9 @@ function App() {
   const [polling, setPolling] = useState(false);
   const [passwordOpen, setPasswordOpen] = useState(false);
   const [passwordDraft, setPasswordDraft] = useState(sessionStorage.getItem("opsPassword") || "");
+  const [sendingText, setSendingText] = useState("");
+  const [linkCopied, setLinkCopied] = useState(false);
+  const endRef = useRef<HTMLDivElement>(null);
 
   const loadOps = useCallback(async () => {
     try {
@@ -80,17 +89,45 @@ function App() {
     }
   }, [filter, query, reasonFilter, selectedId]);
 
+  const loadOpsDetail = useCallback(async () => {
+    if (!selectedId) return;
+    try {
+      const [conversation, events] = await Promise.all([
+        request<Conversation>(`/api/ops/conversations/${selectedId}`),
+        request<TimelineEntry[]>(`/api/ops/conversations/${selectedId}/timeline`),
+      ]);
+      setSelected(conversation);
+      setTimeline(events);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not load conversation");
+    }
+  }, [selectedId]);
+
   const loadChat = useCallback(async () => {
     try {
+      if (sharedConversationId && sharedChatToken) {
+        const detail = await request<Conversation>(
+          `/api/chat/conversations/${sharedConversationId}/messages`,
+          { headers: { "X-Chat-Token": sharedChatToken } },
+        );
+        setConversations([detail]);
+        setSelectedId(sharedConversationId);
+        setSelected({ ...detail, chat_token: sharedChatToken });
+        setError("");
+        return;
+      }
       const rows = await request<Conversation[]>("/api/chat/conversations?limit=80");
       setConversations(rows);
-      if (!selectedId && rows.length) setSelectedId(rows[0].id);
-      if (selectedId) {
-        const detail = await request<Conversation>(`/api/chat/conversations/${selectedId}/messages`);
-        setSelected(detail);
-      } else if (rows.length) {
-        setSelectedId(rows[0].id);
-        setSelected(await request<Conversation>(`/api/chat/conversations/${rows[0].id}/messages`));
+      const activeId = rows.some((row) => row.id === selectedId) ? selectedId : rows[0]?.id || "";
+      if (activeId !== selectedId) setSelectedId(activeId);
+      if (activeId) {
+        const active = rows.find((row) => row.id === activeId);
+        const detail = await request<Conversation>(`/api/chat/conversations/${activeId}/messages`, {
+          headers: active?.chat_token ? { "X-Chat-Token": active.chat_token } : {},
+        });
+        setSelected({ ...detail, chat_token: active?.chat_token });
+      } else {
+        setSelected(null);
       }
       setError("");
     } catch (e) {
@@ -99,37 +136,40 @@ function App() {
   }, [selectedId]);
 
   useEffect(() => {
-    window.history.replaceState({}, "", route === "chat" ? "/chat" : "/ops");
+    const sharedUrl = route === "chat" && sharedConversationId && sharedChatToken
+      ? `/chat?${sharedChatParams.toString()}#token=${encodeURIComponent(sharedChatToken)}`
+      : route === "chat" ? "/chat" : "/ops";
+    window.history.replaceState({}, "", sharedUrl);
   }, [route]);
 
   useEffect(() => {
     if (route === "ops") void loadOps();
     else void loadChat();
     const timer = window.setInterval(() => {
-      if (route === "ops") void loadOps();
+      if (route === "ops") {
+        void loadOps();
+        void loadOpsDetail();
+      }
       else void loadChat();
     }, 12000);
     return () => window.clearInterval(timer);
-  }, [route, loadOps, loadChat]);
+  }, [route, loadOps, loadOpsDetail, loadChat]);
 
   useEffect(() => {
-    if (route !== "ops" || !selectedId) return;
-    Promise.all([
-      request<Conversation>(`/api/ops/conversations/${selectedId}`),
-      request<TimelineEntry[]>(`/api/ops/conversations/${selectedId}/timeline`),
-    ])
-      .then(([conversation, events]) => {
-        setSelected(conversation);
-        setTimeline(events);
-      })
-      .catch((e: unknown) => setError(e instanceof Error ? e.message : "Could not load conversation"));
-  }, [route, selectedId]);
+    if (route === "ops") void loadOpsDetail();
+  }, [route, loadOpsDetail]);
 
   const chatMessages = useMemo(() => selected?.messages || [], [selected]);
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [selected?.id, selected?.messages?.length, sendingText]);
 
   useEffect(() => {
-    request<{ mode: string }>("/health")
-      .then((health) => setTmsMode(health.mode))
+    request<{ mode: string; ai_interpretation_enabled: boolean }>("/health")
+      .then((health) => {
+        setTmsMode(health.mode);
+        setAiInterpretationEnabled(health.ai_interpretation_enabled);
+      })
       .catch(() => setTmsMode("unavailable"));
   }, []);
 
@@ -139,15 +179,27 @@ function App() {
     const text = draft.trim();
     setDraft("");
     setLoading(true);
+    setSendingText(text);
     try {
       if (route === "chat") {
+        const token = selected?.chat_token || sharedChatToken;
+        if (!token) throw new Error("This conversation has no valid customer chat link.");
+        setSelected((current) => current ? {
+          ...current,
+          messages: [...(current.messages || []), {
+            id: -Date.now(), sender: "customer", text, created_at: new Date().toISOString(),
+          }],
+        } : current);
         await request<{ reply: string | null; state: string; outcome: string | null }>(
           `/api/chat/conversations/${selectedId}/messages`,
           {
-            method: "POST", body: JSON.stringify({ text }),
+            method: "POST", headers: { "X-Chat-Token": token }, body: JSON.stringify({ text }),
           },
         );
-        setSelected(await request<Conversation>(`/api/chat/conversations/${selectedId}/messages`));
+        const detail = await request<Conversation>(`/api/chat/conversations/${selectedId}/messages`, {
+          headers: { "X-Chat-Token": token },
+        });
+        setSelected({ ...detail, chat_token: token });
       } else if (selected?.takeover) {
         setSelected(await request<Conversation>(`/api/ops/conversations/${selectedId}/messages`, {
           method: "POST", body: JSON.stringify({ text }),
@@ -158,8 +210,15 @@ function App() {
     } catch (e) {
       setError(e instanceof Error ? e.message : "Message could not be sent");
       setDraft(text);
+      if (route === "chat" && selected?.chat_token) {
+        const detail = await request<Conversation>(`/api/chat/conversations/${selectedId}/messages`, {
+          headers: { "X-Chat-Token": selected.chat_token },
+        }).catch(() => null);
+        if (detail) setSelected({ ...detail, chat_token: selected.chat_token });
+      }
     } finally {
       setLoading(false);
+      setSendingText("");
       if (route === "ops") void loadOps();
     }
   }
@@ -169,8 +228,17 @@ function App() {
     try {
       const detail = await request<Conversation>(
         route === "chat" ? `/api/chat/conversations/${id}/messages` : `/api/ops/conversations/${id}`,
+        route === "chat" ? {
+          headers: {
+            "X-Chat-Token": conversations.find((row) => row.id === id)?.chat_token
+              || (id === sharedConversationId ? sharedChatToken : ""),
+          },
+        } : undefined,
       );
-      setSelected(detail);
+      setSelected(route === "chat" ? {
+        ...detail,
+        chat_token: conversations.find((row) => row.id === id)?.chat_token || sharedChatToken,
+      } : detail);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not load conversation");
     }
@@ -196,6 +264,20 @@ function App() {
       void loadOps();
     } catch (e) {
       setError(e instanceof Error ? e.message : "TMS write retry failed");
+    }
+  }
+
+  async function copyChatLink() {
+    if (!selected) return;
+    try {
+      const { url } = await request<{ url: string }>(
+        `/api/ops/conversations/${selected.id}/chat-link`, { method: "POST" },
+      );
+      await navigator.clipboard.writeText(url);
+      setLinkCopied(true);
+      window.setTimeout(() => setLinkCopied(false), 2500);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not create customer chat link");
     }
   }
 
@@ -241,7 +323,7 @@ function App() {
           <div className="sidebar-label sidebar-section">MONITORING</div>
           <div className="status-card"><span className="status-icon"><Truck size={15} /></span><span><b>TMS connection</b><small><i className={`live-dot ${tmsMode === "unavailable" ? "offline" : ""}`} /> {humanize(tmsMode)} mode</small></span><ArrowUpRight size={14} /></div>
           <div className="sidebar-bottom">
-            <div className="safety-note"><ShieldCheck size={15} /><span>Customer numbers are masked.<br />No customer data sent to AI.</span></div>
+            <div className="safety-note"><ShieldCheck size={15} /><span>Customer numbers are masked.<br />{aiInterpretationEnabled ? "Some chat text may be sent externally after partial masking." : "No chat data is sent to an AI service."}</span></div>
             <span className="version">NDR RESCUE · PILOT 1.0</span>
           </div>
         </aside>
@@ -291,9 +373,10 @@ function App() {
                         <button className={detailView === "chat" ? "selected" : ""} onClick={() => setDetailView("chat")}><MessageCircle size={13} /> Conversation</button>
                         <button className={detailView === "timeline" ? "selected" : ""} onClick={() => setDetailView("timeline")}><Clock3 size={13} /> Shipment timeline</button>
                       </div>
-                      {detailView === "chat" ? <div className="chat-log">
+                      {detailView === "chat" ?                       <div className="chat-log">
                         {selected.messages?.map((message) => <ChatBubble key={message.id} message={message} />)}
                         {!selected.messages?.length && <div className="empty-list"><MessageCircle size={20} />No messages yet.</div>}
+                        <div ref={endRef} />
                       </div> : <div className="timeline-log">
                         {timeline.map((event, index) => {
                           const payloadText = event.payload.payload == null ? "" : String(JSON.stringify(event.payload.payload));
@@ -309,12 +392,15 @@ function App() {
                         <div className="operator-status"><span className={selected.takeover ? "status-dot orange" : "status-dot"} />{selected.takeover ? "You have taken over" : "Agent is handling this conversation"}</div>
                         <div className="operator-actions">
                           <button className={`button ${selected.takeover ? "button-outline" : "button-dark"}`} onClick={() => void changeTakeover()}><Headset size={15} />{selected.takeover ? "Release to agent" : "Take over"}</button>
-                          {selected.pending_action && <button className="button button-warning" onClick={() => void retryPendingWrite()}><Activity size={14} />Retry TMS write</button>}
+                          <button className="button button-outline" onClick={() => void copyChatLink()}><MessageCircle size={14} />{linkCopied ? "Link copied" : "Copy chat link"}</button>
+                          {selected.state === "handed_to_ops" && selected.pending_action && <button className="button button-warning" onClick={() => void retryPendingWrite()}><Activity size={14} />Retry TMS write</button>}
                         </div>
                       </div>
+                      {["resolved", "closed_refused", "opted_out", "human", "handed_to_ops"].includes(selected.state) &&
+                        <div className="chat-status-banner">{selected.state === "resolved" ? "This delivery conversation is complete." : selected.state === "opted_out" ? "This customer has opted out of further messages." : selected.state === "closed_refused" ? "This conversation is closed." : "An operations team member is handling this conversation."}</div>}
                       <form className="message-compose" onSubmit={(e) => void sendMessage(e)}>
-                        <input value={draft} onChange={(e) => setDraft(e.target.value)} placeholder={selected.takeover ? "Reply as an operator…" : "Take over to send a message"} disabled={!selected.takeover || loading || selected.opted_out} />
-                        <button className="send-btn" type="submit" disabled={!selected.takeover || !draft.trim() || loading}><Send size={16} /></button>
+                        <input value={draft} onChange={(e) => setDraft(e.target.value)} placeholder={selected.takeover ? "Reply as an operator…" : "Take over to send a message"} disabled={!selected.takeover || loading || selected.opted_out || ["resolved", "closed_refused", "handed_to_ops"].includes(selected.state)} />
+                        <button className="send-btn" type="submit" disabled={!selected.takeover || !draft.trim() || loading || selected.opted_out || ["resolved", "closed_refused", "handed_to_ops"].includes(selected.state)}><Send size={16} /></button>
                       </form>
                     </>
                   ) : <div className="empty-detail"><div className="empty-icon"><MessageCircle size={22} /></div><h3>Select a conversation</h3><p>Choose an NDR from the queue to view its timeline and chat.</p></div>}
@@ -336,12 +422,18 @@ function App() {
                     <div className="whatsapp-wall">
                       <div className="date-divider"><span>Today</span></div>
                       {chatMessages.map((message) => <ChatBubble key={message.id} message={message} />)}
+                      {sendingText && <div className="typing-indicator">Dellivery is replying…</div>}
+                      {["resolved", "closed_refused", "opted_out", "human", "handed_to_ops"].includes(selected.state) &&
+                        <div className="chat-status-banner">{selected.state === "resolved" ? "Your delivery request is complete." : selected.state === "opted_out" ? "You have opted out of further messages." : selected.state === "closed_refused" ? "This conversation is closed." : "An operations team member will help you here."}</div>}
+                      <div ref={endRef} />
                     </div>
                     <form className="sim-compose" onSubmit={(e) => void sendMessage(e)}>
-                      <input value={draft} onChange={(e) => setDraft(e.target.value)} placeholder={selected.opted_out ? "This customer has opted out" : "Type a customer reply…"} disabled={selected.opted_out || loading} />
-                      <button className="send-btn" type="submit" disabled={selected.opted_out || !draft.trim() || loading}><Send size={16} /></button>
+                      <input value={draft} onChange={(e) => setDraft(e.target.value)} placeholder={selected.opted_out ? "This customer has opted out" : "Type a customer reply…"} disabled={selected.opted_out || loading || ["resolved", "closed_refused", "human", "handed_to_ops"].includes(selected.state)} />
+                      <button className="send-btn" type="submit" disabled={selected.opted_out || !draft.trim() || loading || ["resolved", "closed_refused", "human", "handed_to_ops"].includes(selected.state)}><Send size={16} /></button>
                     </form>
-                    <div className="sim-note"><ShieldCheck size={13} /> Confirmed responses are written to the local mock TMS.</div>
+                    <div className="sim-note"><ShieldCheck size={13} />{aiInterpretationEnabled
+                      ? "AI interpretation is enabled; some chat text may be sent externally after partial masking."
+                      : "No chat data is sent to an AI service."} Confirmed responses are written to the TMS.</div>
                   </> : <div className="empty-detail"><div className="empty-icon"><MessageCircle size={22} /></div><h3>Pick a sample conversation</h3><p>Reply in natural language to test dates, address corrections, opt-out, and more.</p></div>}
                 </div>
               </div>

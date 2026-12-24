@@ -76,3 +76,48 @@ def test_agent_handles_tamil_prepaid_and_does_not_misclassify_normal_text_as_abu
     assert agent.detect_language("Haan sahi hai") == "hinglish"
     assert agent.is_off_topic("Aaj match kaun jeeta?")
     assert not agent.is_off_topic("tomorrow evening")
+
+
+def test_negated_return_and_prepaid_are_not_treated_as_actions():
+    assert agent.create_pending_action(
+        "CUSTOMER_REFUSED", "I don't want to return it, I want it", {}, ""
+    )["action"] == "reattempt"
+    assert agent.create_pending_action(
+        "CUSTOMER_REFUSED", "dont cancel, deliver it", {}, ""
+    )["action"] == "reattempt"
+    assert agent.create_pending_action(
+        "COD_NOT_READY", "I don't want to pay online", {}, ""
+    ) is None
+
+
+def test_short_confirmation_and_optout_phrases():
+    assert agent.is_yes("yes please")
+    assert agent.detect_stop("please stop messaging me")
+
+
+def test_weekday_time_and_opposite_landmark_are_understood(monkeypatch):
+    class FrozenDate:
+        @staticmethod
+        def today_ist():
+            return date(2026, 12, 25)  # Friday
+
+    monkeypatch.setattr(agent, "today_ist", FrozenDate.today_ist)
+    assert agent.parse_date_offset("Monday at 6pm") == 3
+    assert agent.parse_slot("Monday at 6pm") == "evening"
+    assert agent.parse_address("Flat 4, opposite City Mall, pincode 560038") == {
+        "line1": "Flat 4",
+        "landmark": "City Mall",
+        "pincode": "560038",
+    }
+
+
+def test_actual_delivery_date_is_validated_against_current_day(monkeypatch):
+    class FrozenDate:
+        @staticmethod
+        def today_ist():
+            return date(2026, 12, 25)
+
+    monkeypatch.setattr(agent, "today_ist", FrozenDate.today_ist)
+    assert agent.valid_delivery_date(target_date=date(2026, 12, 26))
+    assert not agent.valid_delivery_date(target_date=date(2026, 12, 27))
+    assert not agent.valid_delivery_date(target_date=date(2026, 12, 29))

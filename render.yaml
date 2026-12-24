@@ -16,10 +16,18 @@ services:
         value: https://d2fx6o52qv8n2b.cloudfront.net
       - key: TMS_API_KEY
         sync: false
+      - key: TMS_WEBHOOK_SECRET
+        sync: false
       - key: OPS_PASSWORD
         sync: false
       - key: EVAL_ENABLED
         value: "true"
+      - key: LLM_ENABLED
+        value: "false"
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: LLM_MODEL
+        value: claude-haiku-4-5
       - key: FRONTEND_ORIGIN
         sync: false
 databases:

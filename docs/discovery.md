@@ -14,7 +14,7 @@ The 4-week business targets are RTO below 24% (from 31%), re-attempt success abo
 
 FastAPI receives webhooks and polls paginated NDR events because webhook delivery is not reliable. A durable relational store keeps events, conversations, messages, writes, and timeline entries. A fixed state machine gathers details and asks for confirmation; code validates dates, slots, serviceable pincodes, and write permissions before the TMS client acts. TMS calls share per-key rate limiting, retry transient failures with backoff, and reuse a stable idempotency key. A React customer-chat simulator and operations console expose the conversation, filters, metrics, and human takeover.
 
-The local mode uses the supplied 2,000-event fixture and a mock TMS so the whole flow is testable without secrets. Live mode targets the supplied TMS sandbox and accepts deployment secrets through environment variables. No customer data is sent to an AI service in the default build. Phone numbers are masked in the console; message text is not logged. The configured production API must use a password-protected ops console and an allowlisted frontend origin.
+The local mode uses the supplied 2,000-event fixture and a mock TMS so the whole flow is testable without secrets. Live mode targets the supplied TMS sandbox and accepts deployment secrets through environment variables. AI interpretation is disabled by default. When an operator explicitly enables it, the app sends recent chat text to the configured Anthropic API after partial masking; masking can miss personal details, so enable it only with appropriate authorization and customer disclosure. The model only classifies intent; code still validates actions and asks for confirmation. Phone numbers are masked in the console; message text is not logged. The configured production API must use a password-protected ops console and an allowlisted frontend origin.
 
 ## Hackathon channel and out of scope
 
@@ -29,7 +29,7 @@ The built-in `/chat` page provides the WhatsApp-style web chat required for the 
 | STOP mistaken for abuse | Match explicit opt-out phrases before other intent handling; do not treat “stop wasting my time” as opt-out |
 | TMS outage or rate limiting | Poll in pages; cap calls at 28/minute/key; honor `Retry-After`; retry timeouts and 5xx only |
 | Language or extraction uncertainty | Approved templates, ask again rather than infer, and support human takeover |
-| Customer PII exposure | No model calls in default mode; no raw message logging; mask phone in ops UI; keep secrets in environment configuration |
+| Customer PII exposure | No model calls in default mode; optional model mode discloses external processing and masks known PII; masking can miss details; no raw message logging; mask phone in ops UI; keep secrets in environment configuration |
 | Delayed first contact | Poll automatically every minute and create the customer conversation immediately on ingest |
 
 ## Pilot rollout

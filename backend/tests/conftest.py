@@ -8,6 +8,7 @@ os.environ["APP_ENV"] = "development"
 os.environ["EVAL_ENABLED"] = "true"
 os.environ["TMS_BASE_URL"] = "mock://tms"
 os.environ["TMS_API_KEY"] = ""
+os.environ["TMS_WEBHOOK_SECRET"] = ""
 os.environ["OPS_PASSWORD"] = ""
 
 

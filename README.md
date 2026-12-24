@@ -41,7 +41,9 @@ The `/chat` page is the WhatsApp-style web chat for this hackathon; no WhatsApp 
 - Day/slot validation, Sunday exclusion, six-digit pincode validation and TMS serviceability check before address write.
 - Webhook deduplication and automatic paginated polling; transient TMS retry/backoff, 28-request/minute/key limiter, and idempotency keys.
 - One reminder followed by operations handoff, human takeover, message timeline, filters, and summary metrics.
+- Per-conversation customer chat links use random access tokens; chat listing and sample fixtures require the ops password. Configure `TMS_WEBHOOK_SECRET` before enabling webhook delivery.
 - Eval hooks at `POST /api/eval/conversations` and `POST /api/eval/conversations/{id}/messages`. Keep `EVAL_ENABLED=true` on the judge deployment; `APP_ENV=production` does not disable these routes.
+- Optional LLM intent interpretation is disabled by default. Set `LLM_ENABLED=true` and `ANTHROPIC_API_KEY` only when authorized: recent chat text is sent to Anthropic after partial masking, which can miss personal details. The model never writes to the TMS or replaces confirmation and code validation.
 - Run the supplied 300-case benchmark with `python scripts\evaluate_samples.py` from `backend` after placing the approved `sample_conversations.jsonl` evaluation fixture in `data\fixtures`; local model/message costs are intentionally reported as unmeasured rather than guessed.
 
 ## Live TMS
@@ -72,13 +74,13 @@ Invoke-RestMethod `
   -Headers $headers
 ```
 
-Set `TMS_BASE_URL` and `TMS_API_KEY` on the backend, then let its poller ingest the sandbox NDRs. Open `/chat`, choose an ingested conversation, confirm a re-attempt, and verify one re-attempt in `GET /v1/shipments/{awb}`. The app supplies idempotency keys to prevent duplicate writes. Evaluation calls may also supply a per-request `X-TMS-API-Key` header or `tms_api_key` field; it is used transiently and is not stored in the database.
+Set `TMS_BASE_URL` and `TMS_API_KEY` on the backend, then let its poller ingest the sandbox NDRs. Open `/ops`, enter `OPS_PASSWORD`, choose a conversation, and copy its secure customer chat link. Confirm a re-attempt there, then verify one re-attempt in `GET /v1/shipments/{awb}`. The app supplies idempotency keys to prevent duplicate writes. Evaluation calls may also supply a per-request `X-TMS-API-Key` header or `tms_api_key` field; it is used transiently and is not stored in the database.
 
 Keep `EVAL_ENABLED=true` on the judge deployment. In production, pilot fixtures are not seeded automatically; the polling worker ingests the sandbox events. The ops console requires `OPS_PASSWORD`; production refuses ops access if it is missing. Set `FRONTEND_ORIGIN` to the exact deployed UI origin.
 
 ## Deployment
 
-- `render.yaml` and `backend/Dockerfile` configure the API and PostgreSQL on Render. Set `TMS_API_KEY`, `OPS_PASSWORD`, and `FRONTEND_ORIGIN` as Render secrets/environment values. Keep the configured `EVAL_ENABLED=true` for judging.
+- `render.yaml` and `backend/Dockerfile` configure the API and PostgreSQL on Render. Set `TMS_API_KEY`, `OPS_PASSWORD`, and `FRONTEND_ORIGIN` as Render secrets/environment values. Set `TMS_WEBHOOK_SECRET` if using webhooks. Keep the configured `EVAL_ENABLED=true` for judging.
 - `frontend/vercel.json` configures the Vite UI. Set the Vercel project root directory to `frontend` and `VITE_API_BASE_URL` to the deployed API URL before building.
 - No live deployment is created by this repository: hosting accounts, domain choice, and credentials must be supplied by the operator.
 

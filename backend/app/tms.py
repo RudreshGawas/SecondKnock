@@ -62,9 +62,9 @@ class TmsClient:
             _limiter.wait(self.api_key)
             try:
                 response = self.client.request(method, url, json=payload, params=params, headers=headers)
-            except httpx.TimeoutException:
+            except httpx.TransportError:
                 if attempt == 4:
-                    raise TmsError("TMS request timed out after retries")
+                    raise TmsError("TMS unreachable after retries")
                 time.sleep(min(2 ** attempt + random.random(), 12))
                 continue
             if response.status_code == 429:
