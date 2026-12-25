@@ -82,6 +82,60 @@ NEGATED_RE = re.compile(
     r"(?:want(?:\s+to)?\s+)?(?:return|cancel|pay(?:\s+online)?|online|prepaid)\b",
     re.IGNORECASE,
 )
+GREETING_RE = re.compile(
+    r"^\s*(?:hi+|hello+|hey+|hlo+|namaste|namaskar|vanakkam|good\s+(?:morning|afternoon|evening)|"
+    r"नमस्ते|नमस्कार|வணக்கம்)[!.,\s]*$",
+    re.IGNORECASE,
+)
+LANGUAGE_SWITCH_PATTERNS = [
+    ("en", re.compile(r"\b(?:english\s+please|in\s+english|speak\s+(?:in\s+)?english|reply\s+in\s+english|english\s+mein)\b", re.IGNORECASE)),
+    ("hi", re.compile(r"\b(?:hindi\s+please|in\s+hindi|hindi\s+mein|speak\s+hindi)\b|हिंदी\s+में", re.IGNORECASE)),
+    ("ta", re.compile(r"\b(?:tamil\s+please|in\s+tamil|speak\s+tamil)\b|தமிழில்", re.IGNORECASE)),
+    ("hinglish", re.compile(r"\b(?:hinglish\s+please|in\s+hinglish|hinglish\s+mein)\b", re.IGNORECASE)),
+]
+UNAVAILABLE_RE = re.compile(
+    r"\b(?:out\s+of\s+(?:station|town)|travel(?:l?ing)|not\s+(?:at\s+)?home|nobody\s+(?:at\s+)?home|"
+    r"ghar\s+pe\s+koi\s+nahi|ghar\s+par\s+nahi|bahar\s+hoon)\b|"
+    r"घर\s+पर\s+कोई\s+नहीं|बाहर\s+हूँ|வீட்டில்\s+யாரும்\s+இல்லை|வெளியூரில்",
+    re.IGNORECASE,
+)
+
+
+def detect_explicit_language_switch(text: str) -> str | None:
+    low = unicodedata.normalize("NFKC", text or "").strip()
+    for lang, pattern in LANGUAGE_SWITCH_PATTERNS:
+        if pattern.search(low):
+            return lang
+    return None
+
+
+def is_greeting_only(text: str) -> bool:
+    return bool(GREETING_RE.fullmatch(unicodedata.normalize("NFKC", text or "")))
+
+
+def is_unavailable_note(text: str) -> bool:
+    return bool(UNAVAILABLE_RE.search(unicodedata.normalize("NFKC", text or "")))
+
+
+def strip_negated_schedule(text: str) -> str:
+    """Remove negated day/slot phrases such as 'not morning', 'kal nahi', 'not today'."""
+    cleaned = unicodedata.normalize("NFKC", (text or "").replace("’", "'"))
+    cleaned = re.sub(
+        r"\b(?:not|no)\s+(?:in\s+(?:the\s+)?)?"
+        r"(?:today|tomorrow|day\s+after\s+tomorrow|morning|afternoon|evening|night|"
+        r"monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"\b(?:aaj|kal|parso|subah|dopahar|shaam)\s+(?:nahi|nahin|mat)\b",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"(?:आज|कल|परसों|सुबह|दोपहर|शाम)\s+नहीं", " ", cleaned)
+    return cleaned
 
 
 def strip_negated(text: str) -> str:
@@ -176,8 +230,92 @@ def opening_message(reason: str, language: str | None) -> str:
     return OPENINGS.get(lang, {}).get(reason, REASON_OPENINGS.get(reason, "We can help with your delivery. What would work for you?"))
 
 
-def parse_date_offset(text: str) -> int | None:
+MONTHS = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6,
+    "jul": 7, "july": 7, "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+}
+OUT_OF_WINDOW_RE = re.compile(
+    r"\b(?:next\s+(?:week|month)|after\s+a\s+week|agle\s+haft[ea]|agla\s+hafta)\b|"
+    r"अगले\s+हफ़्ते|अगले\s+हफ्ते|அடுத்த\s+வாரம்",
+    re.IGNORECASE,
+)
+
+
+def parse_requested_date(text: str) -> date | None:
     low = unicodedata.normalize("NFKC", text or "").lower()
+    today = today_ist()
+    iso_match = re.search(r"\b(20\d{2})-(\d{1,2})-(\d{1,2})\b", low)
+    if iso_match:
+        try:
+            return date(int(iso_match.group(1)), int(iso_match.group(2)), int(iso_match.group(3)))
+        except ValueError:
+            return None
+    dmy_match = re.search(r"\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b", low)
+    if dmy_match:
+        day, month, year = int(dmy_match.group(1)), int(dmy_match.group(2)), dmy_match.group(3)
+        year_value = int(year) if year else today.year
+        if year_value < 100:
+            year_value += 2000
+        try:
+            return date(year_value, month, day)
+        except ValueError:
+            return None
+    dm_month_match = re.search(
+        r"\b(\d{1,2})(?:st|nd|rd|th)?\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+        r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+        r"(?:[\s,]+(20\d{2}))?\b",
+        low,
+    )
+    if dm_month_match:
+        day = int(dm_month_match.group(1))
+        month = MONTHS[dm_month_match.group(2)]
+        year_value = int(dm_month_match.group(3)) if dm_month_match.group(3) else today.year
+        try:
+            return date(year_value, month, day)
+        except ValueError:
+            return None
+    md_month_match = re.search(
+        r"\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+        r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+        r"\s+(\d{1,2})(?:st|nd|rd|th)?(?:[\s,]+(20\d{2}))?\b",
+        low,
+    )
+    if md_month_match:
+        month = MONTHS[md_month_match.group(1)]
+        day = int(md_month_match.group(2))
+        year_value = int(md_month_match.group(3)) if md_month_match.group(3) else today.year
+        try:
+            return date(year_value, month, day)
+        except ValueError:
+            return None
+    return None
+
+
+def mentions_out_of_window_date(text: str) -> bool:
+    if OFF_TOPIC_RE.search(unicodedata.normalize("NFKC", text or "")):
+        return False
+    low = unicodedata.normalize("NFKC", text or "").lower()
+    if OUT_OF_WINDOW_RE.search(low):
+        return True
+    requested = parse_requested_date(low)
+    if requested is not None:
+        offset = (requested - today_ist()).days
+        return offset < 0 or offset > 3 or requested.weekday() == 6
+    numeric_offset = re.search(
+        r"\b(?:in|after|within)\s*(\d{1,2})\s*days?\b|\b(\d{1,2})\s*days?\s*(?:later|from now)\b|"
+        r"\b(\d{1,2})\s*din\s*baad\b|(\d{1,2})\s*நாட்களில்",
+        low,
+    )
+    if numeric_offset:
+        offset = int(next(value for value in numeric_offset.groups() if value is not None))
+        return offset > 3
+    return False
+
+
+def parse_date_offset(text: str) -> int | None:
+    low = strip_negated_schedule(text).lower()
     patterns = [
         (2, r"\b(day after tomorrow|parso)\b|परसों|நாளை\s*மறுநாள்"),
         (3, r"\b(in three days|after three days|3 days later|teen din baad)\b|तीन दिन बाद"),
@@ -194,18 +332,10 @@ def parse_date_offset(text: str) -> int | None:
     weekday_match = re.search(r"\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b", low)
     if weekday_match:
         return (weekdays[weekday_match.group(1)] - today_ist().weekday()) % 7
-    match = re.search(r"\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b", low)
-    if match:
-        day, month, year = int(match.group(1)), int(match.group(2)), match.group(3)
-        year_value = int(year) if year else today_ist().year
-        if year_value < 100:
-            year_value += 2000
-        try:
-            target = datetime(year_value, month, day, tzinfo=IST).date()
-            offset = (target - today_ist()).days
-            return offset if 0 <= offset <= 3 else None
-        except ValueError:
-            return None
+    requested = parse_requested_date(low)
+    if requested is not None:
+        offset = (requested - today_ist()).days
+        return offset if 0 <= offset <= 3 else None
     numeric_offset = re.search(
         r"\b(?:in|after|within)\s*(\d)\s*days?\b|\b(\d)\s*days?\s*(?:later|from now)\b|\b(\d)\s*din\s*baad\b|(\d)\s*நாட்களில்",
         low,
@@ -236,7 +366,7 @@ def valid_delivery_date(offset: int | None = None, *, target_date: date | None =
 
 
 def parse_slot(text: str) -> str | None:
-    low = unicodedata.normalize("NFKC", text or "").lower()
+    low = strip_negated_schedule(text).lower()
     time_match = re.search(r"\b(\d{1,2})(?::([0-5]\d))?\s*(am|pm)\b", low)
     if time_match:
         hour = int(time_match.group(1)) % 12
@@ -356,9 +486,11 @@ def create_pending_action(reason: str, text: str, shipment: dict, city: str) -> 
     if reason == "CUSTOMER_REFUSED":
         refusal = (
             "not ordered", "never ordered", "didn't order", "did not order", "not mine",
+            "not my order", "duplicate order", "ordered by mistake", "galti se order",
+            "maine nahi mangwaya", "bhai ne order", "naan order pannala",
             "don't want", "dont want", "no longer want", "do not want", "cancel", "return",
             "nahi chahiye", "nahin chahiye", "wapas le jao", "नहीं चाहिए", "नहीं लेना",
-            "ऑर्डर नहीं किया", "ஆர்டர் செய்யவில்லை", "வேண்டாம்",
+            "ऑर्डर नहीं किया", "गलती से ऑर्डर", "ஆர்டர் செய்யவில்லை", "வேண்டாம்",
         )
         if any(phrase in low for phrase in refusal):
             return {"action": "rto", "reason": "customer confirmed they did not order"}
@@ -372,8 +504,11 @@ def create_pending_action(reason: str, text: str, shipment: dict, city: str) -> 
         return None
     if reason == "COD_NOT_READY":
         if any(phrase in low for phrase in ("online", "prepaid", "pay online", "digital", "upi",
-                                             "gpay", "paytm", "phonepe", "ऑनलाइन", "ஆன்லைனில்",
-                                             "ஆன்லைன்", "இணையம்")):
+                                             "gpay", "google pay", "paytm", "phonepe", "card se",
+                                             "link bhejo", "link bhej", "online link", "online pay",
+                                             "salary kal", "cash nahi", "paise nahi",
+                                             "ऑनलाइन", "लिंक भेज", "आनलाइन", "ஆன்லைனில்",
+                                             "ஆன்லைன்", "இணையம்", "லிங்க்")):
             return {"action": "prepaid"}
         offset = parse_date_offset(text)
         slot = parse_slot(text)

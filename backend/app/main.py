@@ -1,5 +1,7 @@
 import asyncio
+import csv
 import hashlib
+import io
 import json
 import logging
 import re
@@ -17,11 +19,13 @@ from urllib.parse import urlencode
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from pydantic import BaseModel
 from sqlalchemy import desc, func, or_, select
 from sqlalchemy.orm import Session, joinedload
 
 from . import agent
+from . import analytics
 from . import llm
 from .config import (
     ANTHROPIC_API_KEY, APP_ENV, COST_PER_LLM_CALL_INR, COST_PER_MESSAGE_INR, EVAL_ENABLED,
@@ -153,6 +157,21 @@ def available_delivery_days_text(language: str) -> str:
     if language == "hinglish":
         return f"Available dates mein se choose kijiye: {joined} (Sunday chhodkar)."
     return f"Available dates are: {joined} (excluding Sunday)."
+
+
+def unavailable_date_reply(language: str, requested: str | None = None) -> str:
+    prefix = {
+        "hi": "हम केवल आज से अगले 3 दिनों के भीतर (रविवार छोड़कर) डिलीवरी तय कर सकते हैं।",
+        "ta": "இன்று முதல் அடுத்த 3 நாட்களுக்குள் (ஞாயிறு தவிர) மட்டுமே டெலிவரி பதிவு செய்ய முடியும்.",
+        "hinglish": "Hum sirf aaj se agle 3 din ke andar (Sunday chhodkar) delivery schedule kar sakte hain.",
+    }.get(language, "We can only schedule delivery within the next 3 days (excluding Sunday).")
+    if requested:
+        prefix = {
+            "hi": f"{requested} उपलब्ध नहीं है — हम केवल आज से अगले 3 दिनों के भीतर (रविवार छोड़कर) डिलीवरी तय कर सकते हैं।",
+            "ta": f"{requested} கிடைக்கவில்லை — இன்று முதல் அடுத்த 3 நாட்களுக்குள் (ஞாயிறு தவிர) மட்டுமே டெலிவரி பதிவு செய்ய முடியும்.",
+            "hinglish": f"{requested} available nahi hai — hum sirf aaj se agle 3 din ke andar (Sunday chhodkar) delivery schedule kar sakte hain.",
+        }.get(language, f"{requested} isn’t available — we can only schedule delivery within the next 3 days (excluding Sunday).")
+    return f"{prefix} {available_delivery_days_text(language)}"
 
 
 def get_brand_config(db: Session, brand: str | None) -> BrandConfig | None:
@@ -318,6 +337,9 @@ def serialize_conversation(conversation: Conversation, include_messages: bool = 
         "phone_masked": masked_phone(payload),
         "city": (payload.get("address") or {}).get("city", "—"),
         "cod_amount": payload.get("cod_amount"),
+        "attempt_no": payload.get("attempt_no"),
+        "courier_remark": payload.get("courier_remark"),
+        "payment_link": payload.get("payment_link"),
         "created_at": datetime_text(conversation.created_at),
         "updated_at": datetime_text(conversation.updated_at),
         "messages_count": len(conversation.messages),
@@ -565,7 +587,10 @@ def process_customer_message(db: Session, conversation: Conversation, text: str,
     if conversation.opted_out or conversation.state == "opted_out":
         db.commit()
         return {"reply": None, "state": conversation.state, "outcome": conversation.outcome}
-    if len(text.split()) > 2 or agent.detect_language(text) != "en":
+    explicit_lang = agent.detect_explicit_language_switch(text)
+    if explicit_lang:
+        conversation.language = explicit_lang
+    elif len(text.split()) > 2 or agent.detect_language(text) != "en":
         conversation.language = agent.detect_language(text)
     append_timeline(db, conversation.ndr.awb, "customer_replied", {
         "conversation_id": conversation.id,
@@ -639,7 +664,16 @@ def process_customer_message(db: Session, conversation: Conversation, text: str,
         interpretation = llm.understand(
             text, reason, conversation.pending_action, history, known_pii
         )
-    if agent.is_abusive(text) and not actionable:
+    if explicit_lang and not actionable and not local_candidate and not agent.detect_stop(text):
+        reply = agent.opening_message(reason, language)
+    elif agent.is_greeting_only(text) and conversation.state == "collecting":
+        greeting = {
+            "hi": "नमस्ते! ",
+            "ta": "வணக்கம்! ",
+            "hinglish": "Namaste! ",
+        }.get(language, "Hello! ")
+        reply = f"{greeting}{agent.opening_message(reason, language)}"
+    elif agent.is_abusive(text) and not actionable:
         conversation.state = "closed_refused"
         append_timeline(db, conversation.ndr.awb, "closed_refused", {
             "conversation_id": conversation.id,
@@ -745,6 +779,11 @@ def process_customer_message(db: Session, conversation: Conversation, text: str,
             conversation.state = "collecting"
             conversation.pending_action = None
             reply = policy_reply(reason, language, "cancelled")
+        elif candidate.get("action") == "reattempt" and agent.mentions_out_of_window_date(text):
+            req_date = agent.parse_requested_date(text)
+            conversation.state = "collecting"
+            conversation.pending_action = None
+            reply = unavailable_date_reply(language, req_date.strftime("%d %b %Y") if req_date else None)
         else:
             reply = policy_reply(reason, language, "confirm_prompt")
     else:
@@ -900,6 +939,18 @@ def process_customer_message(db: Session, conversation: Conversation, text: str,
             elif agent.is_yes(text) and reason in {"CUSTOMER_NOT_REACHABLE", "FUTURE_DELIVERY_REQUESTED"}:
                 # Handles confirmations after a date rejection (e.g., Sunday) without counting as off-topic.
                 reply = f"{policy_reply(reason, language, 'reattempt_prompt')} {available_delivery_days_text(language)}"
+            elif agent.mentions_out_of_window_date(text):
+                req_date = agent.parse_requested_date(text)
+                reply = unavailable_date_reply(language, req_date.strftime("%d %b %Y") if req_date else None)
+                conversation.redirect_count = 0
+            elif agent.is_unavailable_note(text) and reason in {"CUSTOMER_NOT_REACHABLE", "FUTURE_DELIVERY_REQUESTED", "COD_NOT_READY"}:
+                note = {
+                    "hi": "समझ गया। हम अगले उपलब्ध दिन दोबारा कोशिश कर सकते हैं या आप ऑर्डर लौटाने का अनुरोध कर सकते हैं।",
+                    "ta": "புரிகிறது. கிடைக்கும் அடுத்த நாளில் மீண்டும் முயற்சிக்கலாம் அல்லது திருப்பி அனுப்பக் கோரலாம்.",
+                    "hinglish": "Samajh gaya. Hum next available day re-attempt kar sakte hain ya return request le sakte hain.",
+                }.get(language, "Got it — we can re-attempt on an available day or arrange a return if you’ll be away longer.")
+                reply = f"{note} {available_delivery_days_text(language)}"
+                conversation.redirect_count = 0
             elif agent.is_off_topic(text):
                 conversation.redirect_count += 1
                 if conversation.redirect_count >= 3:
@@ -908,7 +959,11 @@ def process_customer_message(db: Session, conversation: Conversation, text: str,
                         "conversation_id": conversation.id,
                         "reason": "off_topic_limit",
                     })
-                    reply = "I’m asking our operations team to help with this conversation."
+                    reply = {
+                        "hi": "मैं इस बातचीत में मदद के लिए अपनी ऑपरेशंस टीम को जोड़ रहा हूँ।",
+                        "ta": "இந்த உரையாடலுக்கு உதவ எங்கள் செயல்பாட்டுக் குழுவை இணைக்கிறேன்.",
+                        "hinglish": "Main is conversation mein help ke liye hamari operations team ko tag kar raha hoon.",
+                    }.get(language, "I’m asking our operations team to help with this conversation.")
                 else:
                     reply = policy_reply(reason, language, "redirect")
             elif reason in {"CUSTOMER_NOT_REACHABLE", "FUTURE_DELIVERY_REQUESTED"}:
@@ -1000,10 +1055,12 @@ def process_reminders() -> dict:
             updated_at = normalized_datetime(conversation.updated_at)
             if updated_at <= handoff_cutoff and conversation.reminder_sent:
                 conversation.state = "handed_to_ops"
-                create_message(
-                    db, conversation.id, "assistant",
-                    "An operations team member will help with your delivery shortly.",
-                )
+                handoff_msg = {
+                    "hi": "हमारी ऑपरेशंस टीम का सदस्य जल्द आपकी डिलीवरी में मदद करेगा।",
+                    "ta": "எங்கள் செயல்பாட்டுக் குழு உறுப்பினர் விரைவில் உங்கள் டெலிவரிக்கு உதவுவார்.",
+                    "hinglish": "Hamari operations team ke member jald aapki delivery mein help karenge.",
+                }.get(conversation.language, "An operations team member will help with your delivery shortly.")
+                create_message(db, conversation.id, "assistant", handoff_msg)
                 append_timeline(db, conversation.ndr.awb, "handed_to_ops", {
                     "conversation_id": conversation.id,
                     "reason": "no_reply",
@@ -1287,6 +1344,124 @@ def ops_timeline(conversation_id: str, db: Session = Depends(get_db)):
             for event in events]
 
 
+@app.get("/api/ops/conversations/{conversation_id}/audit", dependencies=[Depends(ops_access)])
+def ops_audit(conversation_id: str, db: Session = Depends(get_db)):
+    conversation = get_conversation(db, conversation_id)
+    writes = db.scalars(
+        select(TmsWrite).where(TmsWrite.conversation_id == conversation.id).order_by(TmsWrite.id)
+    ).all()
+    ordered_msgs = sorted(
+        conversation.messages,
+        key=lambda item: (
+            normalized_datetime(item.created_at) if item.created_at else current_time(),
+            item.id or 0,
+        ),
+    )
+    customer_turns = [m.text for m in ordered_msgs if m.sender == "customer"]
+    events = db.scalars(
+        select(TimelineEvent).where(TimelineEvent.awb == conversation.ndr.awb)
+        .order_by(TimelineEvent.created_at, TimelineEvent.id)
+    ).all()
+    reconciliation_source = None
+    for ev in reversed(events):
+        if isinstance(ev.payload, dict) and ev.payload.get("source") in {
+            "lost_response_reconciled", "existing_tms_timeline"
+        }:
+            reconciliation_source = ev.payload.get("source")
+            break
+    return {
+        "awb": conversation.ndr.awb,
+        "reason_code": conversation.ndr.reason_code,
+        "language": conversation.language,
+        "state": conversation.state,
+        "outcome": conversation.outcome,
+        "pending_action": conversation.pending_action,
+        "redirect_count": conversation.redirect_count,
+        "reminder_sent": conversation.reminder_sent,
+        "last_customer_message": customer_turns[-1] if customer_turns else None,
+        "reconciliation_source": reconciliation_source,
+        "writes": [
+            {
+                "idempotency_key": w.idempotency_key,
+                "action": w.action,
+                "payload": w.payload,
+                "status": w.status,
+                "attempts": w.attempts,
+            }
+            for w in writes
+        ],
+    }
+
+
+@app.get("/api/ops/analytics", dependencies=[Depends(ops_access)])
+def ops_analytics(db: Session = Depends(get_db)):
+    return analytics.build_analytics(db)
+
+
+@app.get("/api/ops/tms-health", dependencies=[Depends(ops_access)])
+def ops_tms_health(db: Session = Depends(get_db)):
+    return analytics.build_tms_health(db)
+
+
+@app.post("/api/ops/analytics/ai-brief", dependencies=[Depends(ops_access)])
+def ops_analytics_brief(db: Session = Depends(get_db)):
+    summary = analytics.build_analytics(db)
+    return analytics.generate_executive_brief(summary)
+
+
+@app.get("/api/ops/brands-list", dependencies=[Depends(ops_access)])
+def ops_brands_list(db: Session = Depends(get_db)):
+    payloads = db.scalars(select(NdrEvent.payload)).all()
+    brands = sorted({str(p.get("brand")).strip() for p in payloads if isinstance(p, dict) and p.get("brand")})
+    return {"brands": brands}
+
+
+@app.get("/api/ops/export.csv", dependencies=[Depends(ops_access)])
+def ops_export_csv(
+    status: str | None = None,
+    reason: str | None = None,
+    language: str | None = None,
+    brand: str | None = None,
+    db: Session = Depends(get_db),
+):
+    stmt = select(Conversation).options(joinedload(Conversation.ndr), joinedload(Conversation.messages))
+    if status == "active":
+        stmt = stmt.where(Conversation.state.notin_(["resolved", "opted_out", "closed_refused"]))
+    elif status and status != "all":
+        stmt = stmt.where(Conversation.state == status)
+    if reason:
+        stmt = stmt.where(Conversation.ndr.has(NdrEvent.reason_code == reason))
+    if language:
+        stmt = stmt.where(Conversation.language == language)
+    stmt = stmt.order_by(desc(Conversation.updated_at)).limit(2000)
+    rows = db.scalars(stmt).unique().all()
+    if brand:
+        needle = brand.strip().lower()
+        rows = [row for row in rows if str(row.ndr.payload.get("brand") or "").strip().lower() == needle]
+
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow([
+        "awb", "ndr_id", "brand", "reason_code", "language", "state", "outcome",
+        "phone_masked", "city", "cod_amount", "messages_count", "opted_out",
+        "takeover", "created_at", "updated_at",
+    ])
+    for row in rows:
+        item = serialize_conversation(row)
+        writer.writerow([
+            item["awb"], item["ndr_id"], item["brand"], item["reason_code"],
+            item["language"], item["state"], item["outcome"] or "",
+            item["phone_masked"], item["city"], item["cod_amount"] or "",
+            item["messages_count"], item["opted_out"], item["takeover"],
+            item["created_at"], item["updated_at"],
+        ])
+    return Response(
+        content=buffer.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="dellivery-ndr-export.csv"'},
+    )
+
+
 @app.post("/api/ops/conversations/{conversation_id}/takeover", dependencies=[Depends(ops_access)])
 def ops_takeover(conversation_id: str, db: Session = Depends(get_db)):
     conversation = get_conversation(db, conversation_id, for_update=True)
@@ -1548,10 +1723,25 @@ def chat_list(limit: int = 100, db: Session = Depends(get_db)):
         select(Conversation).options(joinedload(Conversation.ndr), joinedload(Conversation.messages))
         .order_by(desc(Conversation.updated_at)).limit(min(max(limit, 1), 250))
     ).unique().all()
+    ids = [row.id for row in rows]
+    tokens_by_id: dict[str, str] = {}
+    if ids:
+        existing_tokens = db.scalars(
+            select(ChatAccessToken).where(ChatAccessToken.conversation_id.in_(ids))
+        ).all()
+        tokens_by_id = {record.conversation_id: record.token for record in existing_tokens}
+    created_any = False
     response = []
     for row in rows:
-        response.append({**serialize_conversation(row), "chat_token": ensure_chat_token(db, row)})
-    db.commit()
+        token = tokens_by_id.get(row.id)
+        if not token:
+            token = secrets.token_urlsafe(32)
+            db.add(ChatAccessToken(conversation_id=row.id, token=token))
+            tokens_by_id[row.id] = token
+            created_any = True
+        response.append({**serialize_conversation(row), "chat_token": token})
+    if created_any:
+        db.commit()
     return response
 
 

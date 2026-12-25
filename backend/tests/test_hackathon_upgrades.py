@@ -316,3 +316,45 @@ def test_shipment_matches_action_real_sandbox_shapes():
         {"line1": "Flat 4", "pincode": "560001"},
         "k5",
     )
+
+
+def test_out_of_window_and_explicit_dates_give_helpful_guidance(monkeypatch):
+    monkeypatch.setattr(main.agent, "today_ist", lambda: date(2026, 12, 25))
+    conv_id = f"test-far-date-{uuid.uuid4().hex}"
+    in_window_id = f"test-month-date-{uuid.uuid4().hex}"
+    with TestClient(app) as client:
+        client.post("/api/eval/conversations", json={
+            "conversation_id": conv_id,
+            "reason_code": "COD_NOT_READY",
+            "language": "en",
+        })
+        far = client.post(
+            f"/api/eval/conversations/{conv_id}/messages",
+            json={"text": "can you come on 27/12/2027?"},
+        ).json()
+        assert far["state"] == "collecting"
+        assert far["conversation"]["redirect_count"] == 0
+        assert "27 Dec 2027" in far["reply"]
+        assert "next 3 days" in far["reply"].lower()
+        assert "Sat 26 Dec" in far["reply"]
+
+        week = client.post(
+            f"/api/eval/conversations/{conv_id}/messages",
+            json={"text": "deliver next week"},
+        ).json()
+        assert week["state"] == "collecting"
+        assert week["conversation"]["redirect_count"] == 0
+        assert "next 3 days" in week["reply"].lower()
+
+        client.post("/api/eval/conversations", json={
+            "conversation_id": in_window_id,
+            "reason_code": "CUSTOMER_NOT_REACHABLE",
+            "language": "en",
+        })
+        valid_date = client.post(
+            f"/api/eval/conversations/{in_window_id}/messages",
+            json={"text": "26 Dec evening"},
+        ).json()
+        assert valid_date["state"] == "confirming"
+        assert valid_date["conversation"]["pending_action"]["delivery_date"] == "2026-12-26"
+        assert valid_date["conversation"]["pending_action"]["slot"] == "evening"

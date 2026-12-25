@@ -1,19 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
-  Activity, ArrowDown, ArrowLeft, ArrowUpRight, Bot, Check, ChevronDown, CircleHelp,
-  Clock3, Headset, MessageCircle, PackageCheck, PhoneCall, Search,
-  Send, ShieldCheck, Siren, SlidersHorizontal, Trash2, Truck, UserRound, X,
+  Activity, ArrowDown, ArrowLeft, ArrowUpRight, BarChart3, BellRing, Bot, Check, ChevronDown,
+  CircleHelp, Clock3, Download, Headset, MessageCircle, PackageCheck, PhoneCall, Search,
+  Send, ShieldCheck, Siren, SlidersHorizontal, Sparkles, Trash2, Truck, UserRound, X,
 } from "lucide-react";
 
 const API = import.meta.env.VITE_API_BASE_URL || "";
 type Message = { id: number; sender: string; text: string; created_at: string };
 type TimelineEntry = { event_type: string; payload: Record<string, unknown>; created_at: string };
+type AuditWrite = { idempotency_key: string; action: string; payload: Record<string, unknown>; status: string; attempts: number };
+type AuditSummary = {
+  awb: string; reason_code: string; language: string; state: string; outcome?: string | null;
+  pending_action?: Record<string, unknown> | null; redirect_count: number; reminder_sent: boolean;
+  last_customer_message?: string | null; reconciliation_source?: string | null; writes: AuditWrite[];
+};
 type BrandConfig = { brand: string; tone: string; allowed_actions: string[]; languages: string[] };
 type Conversation = {
   id: string; ndr_id: string; awb: string; brand: string; reason_code: string;
   state: string; language: string; outcome?: string | null; pending_action?: Record<string, unknown> | null;
   opted_out: boolean; takeover: boolean; reminder_sent?: boolean; customer_name: string;
   phone_masked: string; city: string; cod_amount?: number | null;
+  attempt_no?: number | null; courier_remark?: string | null; payment_link?: string | null;
   created_at: string; updated_at: string; messages_count: number; last_message?: string;
   messages?: Message[]; chat_token?: string;
 };
@@ -23,6 +30,52 @@ type Metrics = {
   closed_refused: number; opt_outs: number; confirmed_writes: number; rescue_rate: number;
   median_time_to_resolve_minutes: number | null; avg_time_to_resolve_minutes: number | null;
   estimated_cost_inr: number | null; cost_per_rescue_inr: number | null;
+};
+type AnalyticsBucket = {
+  key: string; total: number; contacted: number; replied: number; rescued: number;
+  rto_confirmed: number; opt_outs: number; handed_to_ops: number;
+  rescue_rate_pct: number; rto_rate_pct: number; avg_messages: number; median_ttr_minutes: number | null;
+};
+type AnalyticsInsight = { severity: string; title: string; detail: string };
+type AnalyticsData = {
+  generated_at: string; pii_included: boolean; total_ndrs: number; rescue_rate_pct: number;
+  rto_rate_pct: number; opt_out_rate_pct: number; reply_rate_pct: number; median_ttr_minutes: number | null;
+  funnel: { stage: string; count: number; pct: number }[];
+  roi: {
+    rescued: number; rto_confirmed: number; estimated_cost_inr: number; cost_per_rescue_inr: number | null;
+    rto_freight_assumption_inr: number; estimated_rto_savings_low_inr: number;
+    estimated_rto_savings_inr: number; estimated_rto_savings_high_inr: number;
+    net_savings_inr: number; roi_multiple: number;
+  };
+  sla_aging_open: { under_30m: number; "30m_to_2h": number; "2h_to_6h": number; over_6h: number };
+  by_reason: AnalyticsBucket[]; by_language: AnalyticsBucket[]; by_brand: AnalyticsBucket[];
+  tms_health: {
+    total_writes: number; confirmed_writes: number; confirmation_rate_pct: number;
+    retried_recovered: number; lost_response_reconciled: number; existing_timeline_reconciled: number;
+    uncertain_pending: number; webhook_receipts: number; pincode_checks: number;
+    pincode_unserviceable: number; pincode_unavailable: number; voice_calls_requested: number; brand_policy_blocks: number;
+  };
+  insights: AnalyticsInsight[];
+};
+
+const CANNED_REPLIES: Record<string, { label: string; text: string }[]> = {
+  en: [
+    { label: "Confirm slot", text: "Hi, this is Dellivery ops. Could you confirm your preferred day and morning/afternoon/evening slot?" },
+    { label: "Sorry / recheck", text: "Apologies for the mix-up! We’re reviewing your delivery slot and will confirm the update shortly." },
+    { label: "Support info", text: "For billing or refund queries, please contact the brand’s support team directly. I can help reschedule your parcel." },
+  ],
+  hinglish: [
+    { label: "Confirm slot", text: "Hi, Dellivery ops team se. Delivery ke liye kaunsa din aur morning/afternoon/evening slot sahi rahega?" },
+    { label: "Sorry / recheck", text: "Galti ke liye sorry! Hum aapka delivery slot abhi check karke confirm kar rahe hain." },
+    { label: "Support info", text: "Refund ya billing ke liye brand support team se contact karein. Main delivery reschedule mein help kar sakta hoon." },
+  ],
+  hi: [
+    { label: "Confirm slot", text: "नमस्ते, मैं डिलीवरी ऑपरेशंस टीम से हूँ। कृपया सही दिन और सुबह/दोपहर/शाम का समय बताएं।" },
+    { label: "Sorry / recheck", text: "असुविधा के लिए खेद है। हम आपका डिलीवरी समय जाँचकर जल्द पुष्टि करेंगे।" },
+  ],
+  ta: [
+    { label: "Confirm slot", text: "வணக்கம், டெலிவரி குழுவிலிருந்து. உங்களுக்கு வசதியான நாள் மற்றும் நேரத்தைத் தெரிவியுங்கள்." },
+  ],
 };
 
 const ALL_ACTIONS = ["reattempt", "address_update", "prepaid", "rto"] as const;
@@ -60,11 +113,19 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 function App() {
-  const [route, setRoute] = useState(window.location.pathname === "/chat" ? "chat" : "ops");
+  const [route, setRoute] = useState(
+    window.location.pathname === "/chat" ? "chat" : window.location.pathname === "/analytics" ? "analytics" : "ops",
+  );
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [selectedId, setSelectedId] = useState("");
   const [selected, setSelected] = useState<Conversation | null>(null);
   const [timeline, setTimeline] = useState<TimelineEntry[]>([]);
+  const [audit, setAudit] = useState<AuditSummary | null>(null);
+  const [analyticsData, setAnalyticsData] = useState<AnalyticsData | null>(null);
+  const [execBrief, setExecBrief] = useState<{ mode: string; brief: string } | null>(null);
+  const [briefLoading, setBriefLoading] = useState(false);
+  const [brandOptions, setBrandOptions] = useState<string[]>([]);
+  const [remindersRunning, setRemindersRunning] = useState(false);
   const [detailView, setDetailView] = useState<"chat" | "timeline">("chat");
   const [tmsMode, setTmsMode] = useState("checking");
   const [aiInterpretationEnabled, setAiInterpretationEnabled] = useState(false);
@@ -76,6 +137,7 @@ function App() {
   const [brandFilter, setBrandFilter] = useState("");
   const [draft, setDraft] = useState("");
   const [error, setError] = useState("");
+  const [opsAuthRequired, setOpsAuthRequired] = useState(false);
   const [chatAuthRequired, setChatAuthRequired] = useState(false);
   const [loading, setLoading] = useState(false);
   const [polling, setPolling] = useState(false);
@@ -106,6 +168,7 @@ function App() {
       ]);
       setConversations(rows);
       setMetrics(totals);
+      setOpsAuthRequired(false);
       setError("");
       if (!selectedId && rows.length) setSelectedId(rows[0].id);
       if (selectedId && rows.every((row) => row.id !== selectedId)) {
@@ -116,23 +179,53 @@ function App() {
         }
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not load operations data");
+      const msg = e instanceof Error ? e.message : "Could not load operations data";
+      setOpsAuthRequired(msg.toLowerCase().includes("password"));
+      setError(msg);
     }
   }, [brandFilter, filter, languageFilter, query, reasonFilter, selectedId]);
 
   const loadOpsDetail = useCallback(async () => {
     if (!selectedId) return;
     try {
-      const [conversation, events] = await Promise.all([
+      const [conversation, events, auditData] = await Promise.all([
         request<Conversation>(`/api/ops/conversations/${selectedId}`),
         request<TimelineEntry[]>(`/api/ops/conversations/${selectedId}/timeline`),
+        request<AuditSummary>(`/api/ops/conversations/${selectedId}/audit`),
       ]);
       setSelected(conversation);
       setTimeline(events);
+      setAudit(auditData);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not load conversation");
     }
   }, [selectedId]);
+
+  const loadAnalytics = useCallback(async () => {
+    try {
+      const [data, brandsRes] = await Promise.all([
+        request<AnalyticsData>("/api/ops/analytics"),
+        request<{ brands: string[] }>("/api/ops/brands-list").catch(() => ({ brands: [] })),
+      ]);
+      setAnalyticsData(data);
+      setBrandOptions(brandsRes.brands);
+      setOpsAuthRequired(false);
+      setError("");
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : "Could not load analytics";
+      setOpsAuthRequired(msg.toLowerCase().includes("password"));
+      setError(msg);
+    }
+  }, []);
+
+  const loadBrandOptions = useCallback(async () => {
+    try {
+      const res = await request<{ brands: string[] }>("/api/ops/brands-list");
+      setBrandOptions(res.brands);
+    } catch {
+      /* ignore */
+    }
+  }, []);
 
   const loadBrands = useCallback(async () => {
     try {
@@ -181,22 +274,31 @@ function App() {
   useEffect(() => {
     const sharedUrl = route === "chat" && sharedConversationId && sharedChatToken
       ? `/chat?${sharedChatParams.toString()}#token=${encodeURIComponent(sharedChatToken)}`
-      : route === "chat" ? "/chat" : "/ops";
+      : route === "chat" ? "/chat" : route === "analytics" ? "/analytics" : "/ops";
     window.history.replaceState({}, "", sharedUrl);
   }, [route]);
 
   useEffect(() => {
-    if (route === "ops") void loadOps();
-    else void loadChat();
+    if (route === "ops") {
+      void loadOps();
+      void loadBrandOptions();
+    } else if (route === "analytics") {
+      void loadAnalytics();
+    } else {
+      void loadChat();
+    }
     const timer = window.setInterval(() => {
       if (route === "ops") {
         void loadOps();
         void loadOpsDetail();
+      } else if (route === "analytics") {
+        void loadAnalytics();
+      } else {
+        void loadChat();
       }
-      else void loadChat();
     }, 12000);
     return () => window.clearInterval(timer);
-  }, [route, loadOps, loadOpsDetail, loadChat]);
+  }, [route, loadOps, loadOpsDetail, loadAnalytics, loadBrandOptions, loadChat]);
 
   useEffect(() => {
     if (route === "ops") void loadOpsDetail();
@@ -271,7 +373,10 @@ function App() {
 
   async function selectConversation(id: string) {
     setSelectedId(id);
-    if (route === "ops") setTimeline([]);
+    if (route === "ops") {
+      setTimeline([]);
+      setAudit(null);
+    }
     try {
       const detail = await request<Conversation>(
         route === "chat" ? `/api/chat/conversations/${id}/messages` : `/api/ops/conversations/${id}`,
@@ -359,6 +464,55 @@ function App() {
     }
   }
 
+  async function runRemindersNow() {
+    setRemindersRunning(true);
+    try {
+      const res = await request<{ reminders_sent: number; handed_to_ops: number }>("/api/ops/reminders/run", { method: "POST" });
+      setError(`Reminders sent: ${res.reminders_sent} · Escalated to ops: ${res.handed_to_ops}.`);
+      void loadOps();
+      void loadOpsDetail();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not run reminders");
+    } finally {
+      setRemindersRunning(false);
+    }
+  }
+
+  async function exportCsv() {
+    try {
+      const params = new URLSearchParams({ status: filter });
+      if (reasonFilter) params.set("reason", reasonFilter);
+      if (languageFilter) params.set("language", languageFilter);
+      if (brandFilter.trim()) params.set("brand", brandFilter.trim());
+      const headers = new Headers();
+      const password = sessionStorage.getItem("opsPassword");
+      if (password) headers.set("X-Ops-Password", password);
+      const res = await fetch(`${API}/api/ops/export.csv?${params.toString()}`, { headers });
+      if (!res.ok) throw new Error(`Export failed (${res.status})`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "dellivery-ndr-export.csv";
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "CSV export failed");
+    }
+  }
+
+  async function generateBrief() {
+    setBriefLoading(true);
+    try {
+      const res = await request<{ mode: string; pii_sent: boolean; brief: string }>("/api/ops/analytics/ai-brief", { method: "POST" });
+      setExecBrief({ mode: res.mode, brief: res.brief });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not generate brief");
+    } finally {
+      setBriefLoading(false);
+    }
+  }
+
   async function saveBrandConfig(event: FormEvent) {
     event.preventDefault();
     const name = brandFormName.trim();
@@ -397,6 +551,7 @@ function App() {
     sessionStorage.setItem("opsPassword", passwordDraft);
     setPasswordOpen(false);
     if (route === "ops") void loadOps();
+    else if (route === "analytics") void loadAnalytics();
     else void loadChat();
   }
 
@@ -423,6 +578,7 @@ function App() {
         <aside className="sidebar">
           <div className="sidebar-label">WORKSPACE</div>
           <button className={`nav-item ${route === "ops" ? "active" : ""}`} onClick={() => setRoute("ops")}><Activity size={17} /> Operations <span className="nav-count">{metrics?.active ?? "—"}</span></button>
+          <button className={`nav-item ${route === "analytics" ? "active" : ""}`} onClick={() => setRoute("analytics")}><BarChart3 size={17} /> Analytics</button>
           <button className={`nav-item ${route === "chat" ? "active" : ""}`} onClick={() => setRoute("chat")}><MessageCircle size={17} /> Customer chat</button>
           <button className="nav-item" onClick={openBrandsModal}><SlidersHorizontal size={17} /> Brand rules</button>
           <div className="sidebar-label sidebar-section">MONITORING</div>
@@ -438,7 +594,11 @@ function App() {
             <section className="ops-page">
               <div className="page-heading">
                 <div><div className="eyebrow">OVERVIEW <span>/</span> NDR MANAGEMENT</div><h1>Operations desk</h1><p>Monitor failed deliveries, rescue shipments, and step in when needed.</p></div>
-                <button className="button button-outline" onClick={() => void pollNow()} disabled={polling}><ArrowDown size={15} />{polling ? "Syncing…" : "Sync TMS"}</button>
+                <div className="header-actions">
+                  <button className="button button-outline" onClick={() => void runRemindersNow()} disabled={remindersRunning}><BellRing size={14} />{remindersRunning ? "Checking…" : "Run reminders"}</button>
+                  <button className="button button-outline" onClick={() => void exportCsv()}><Download size={14} />Export CSV</button>
+                  <button className="button button-outline" onClick={() => void pollNow()} disabled={polling}><ArrowDown size={15} />{polling ? "Syncing…" : "Sync TMS"}</button>
+                </div>
               </div>
               <div className="metric-grid">
                 <Metric icon={<Activity size={17} />} label="Contacted" value={metrics?.contacted ?? "—"} hint={`${metrics?.contacted_rate ?? 0}% of ${metrics?.total ?? 0} NDRs · ${metrics?.active ?? 0} open`} tone="blue" />
@@ -451,7 +611,8 @@ function App() {
                   <div className="queue-heading"><div><h2>Conversations <span className="count-pill">{conversations.length}</span></h2><p>Review and assist customer cases</p></div></div>
                   <div className="queue-tools queue-tools-extended">
                     <label className="searchbox"><Search size={15} /><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search AWB or NDR" /></label>
-                    <label className="searchbox"><input value={brandFilter} onChange={(e) => setBrandFilter(e.target.value)} placeholder="Filter brand" /></label>
+                    <label className="searchbox"><input list="brand-options" value={brandFilter} onChange={(e) => setBrandFilter(e.target.value)} placeholder="Filter brand" /></label>
+                    <datalist id="brand-options">{brandOptions.map((brand) => <option key={brand} value={brand} />)}</datalist>
                     <select value={filter} onChange={(e) => setFilter(e.target.value)} aria-label="Conversation status">
                       <option value="all">All statuses</option>
                       <option value="active">All active</option>
@@ -473,8 +634,9 @@ function App() {
                     </select>
                   </div>
                   <div className="conversation-list">
+                    {opsAuthRequired && <div className="empty-list"><ShieldCheck size={18} /><span>Enter the ops password to load conversations.</span><button className="button button-dark" onClick={() => setPasswordOpen(true)}>Enter Ops password</button></div>}
                     {conversations.map((item) => <ConversationRow key={item.id} item={item} active={selectedId === item.id} onClick={() => void selectConversation(item.id)} />)}
-                    {!conversations.length && <div className="empty-list"><Search size={20} /><span>No conversations match these filters.</span></div>}
+                    {!opsAuthRequired && !conversations.length && <div className="empty-list"><Search size={20} /><span>No conversations match these filters.</span></div>}
                   </div>
                   <div className="queue-footer">Showing latest {conversations.length} conversations <button onClick={() => void loadOps()}>Refresh</button></div>
                 </div>
@@ -486,8 +648,12 @@ function App() {
                         <div className="header-actions"><StatePill state={selected.state} /><button className="icon-btn" title="View timeline" onClick={() => setDetailView(detailView === "chat" ? "timeline" : "chat")}><Clock3 size={17} /></button></div>
                       </div>
                       <div className="shipment-strip">
-                        <div><span className="strip-label">SHIPMENT</span><strong>{selected.awb}</strong></div><div><span className="strip-label">BRAND</span><strong>{selected.brand}</strong></div><div><span className="strip-label">NDR REASON</span><strong>{reasonLabels[selected.reason_code] || humanize(selected.reason_code)}</strong></div><div><span className="strip-label">LANGUAGE</span><strong>{selected.language.toUpperCase()}</strong></div>
+                        <div><span className="strip-label">SHIPMENT</span><strong>{selected.awb}</strong></div>
+                        <div><span className="strip-label">BRAND</span><strong>{selected.brand}{selected.cod_amount ? ` · ₹${selected.cod_amount}` : ""}</strong></div>
+                        <div><span className="strip-label">NDR REASON</span><strong>{reasonLabels[selected.reason_code] || humanize(selected.reason_code)}</strong></div>
+                        <div><span className="strip-label">LANGUAGE</span><strong>{selected.language.toUpperCase()}</strong></div>
                       </div>
+                      {selected.payment_link && <div className="payment-strip">Payment link: <a href={selected.payment_link} target="_blank" rel="noreferrer">{selected.payment_link}</a></div>}
                       <div className="detail-tabs">
                         <button className={detailView === "chat" ? "selected" : ""} onClick={() => setDetailView("chat")}><MessageCircle size={13} /> Conversation</button>
                         <button className={detailView === "timeline" ? "selected" : ""} onClick={() => setDetailView("timeline")}><Clock3 size={13} /> Shipment timeline ({timeline.length})</button>
@@ -497,6 +663,16 @@ function App() {
                         {!selected.messages?.length && <div className="empty-list"><MessageCircle size={20} />No messages yet.</div>}
                         <div ref={endRef} />
                       </div> : <div className="timeline-log">
+                        {audit && <div className="audit-card">
+                          <div className="audit-head"><strong>Audit summary</strong><span>{audit.reconciliation_source ? `Reconciled: ${humanize(audit.reconciliation_source)}` : audit.outcome ? `Outcome: ${humanize(audit.outcome)}` : `State: ${humanize(audit.state)}`}</span></div>
+                          <div className="audit-grid">
+                            <div><small>Last customer reply</small><b>{audit.last_customer_message || "No reply yet"}</b></div>
+                            <div><small>Flags</small><b>{audit.reminder_sent ? "Reminder sent" : "No reminder"} · {audit.redirect_count} redirect(s)</b></div>
+                          </div>
+                          {audit.writes.map((w) => <div className="audit-write" key={w.idempotency_key}>
+                            <code>{w.action}</code><span>{w.status} ({w.attempts} try)</span><small>{w.idempotency_key}</small>
+                          </div>)}
+                        </div>}
                         {timeline.map((event, index) => {
                           const detailObj = event.payload || {};
                           const summaryText = Object.keys(detailObj).length ? JSON.stringify(detailObj) : "";
@@ -521,6 +697,13 @@ function App() {
                       </div>
                       {["resolved", "closed_refused", "opted_out", "human", "handed_to_ops"].includes(selected.state) &&
                         <div className="chat-status-banner">{selected.state === "resolved" ? `This delivery conversation is complete${selected.outcome ? ` (${humanize(selected.outcome)})` : ""}.` : selected.state === "opted_out" ? "This customer has opted out of further messages." : selected.state === "closed_refused" ? "This conversation is closed." : "An operations team member is handling this conversation."}</div>}
+                      {selected.takeover && !selected.opted_out && !["resolved", "closed_refused", "handed_to_ops"].includes(selected.state) && (
+                        <div className="canned-bar">
+                          {(CANNED_REPLIES[selected.language] || CANNED_REPLIES.en).map((item) => (
+                            <button type="button" key={item.label} onClick={() => setDraft(item.text)}>{item.label}</button>
+                          ))}
+                        </div>
+                      )}
                       <form className="message-compose" onSubmit={(e) => void sendMessage(e)}>
                         <input value={draft} onChange={(e) => setDraft(e.target.value)} placeholder={selected.takeover ? "Reply as an operator…" : "Take over to send a message"} disabled={!selected.takeover || loading || selected.opted_out || ["resolved", "closed_refused", "handed_to_ops"].includes(selected.state)} />
                         <button className="send-btn" type="submit" disabled={!selected.takeover || !draft.trim() || loading || selected.opted_out || ["resolved", "closed_refused", "handed_to_ops"].includes(selected.state)}><Send size={16} /></button>
@@ -530,6 +713,79 @@ function App() {
                 </div>
               </div>
               <div className="page-footer"><span><ShieldCheck size={14} /> Safe operations are on: explicit confirmation required before every TMS write.</span><button onClick={() => setHelpOpen(true)}><CircleHelp size={14} /> Need help?</button></div>
+            </section>
+          ) : route === "analytics" ? (
+            <section className="ops-page analytics-page">
+              <div className="page-heading">
+                <div><div className="eyebrow">ANALYTICS <span>/</span> ZERO-PII INSIGHTS</div><h1>Performance &amp; ROI</h1><p>Aggregated rescue funnel, RTO freight savings, SLA aging, and TMS reliability. No chat PII leaves your server.</p></div>
+                <div className="header-actions">
+                  <button className="button button-outline" onClick={() => void exportCsv()}><Download size={14} />Export CSV</button>
+                  <button className="button button-dark" onClick={() => void generateBrief()} disabled={briefLoading}><Sparkles size={14} />{briefLoading ? "Generating…" : "Generate executive brief"}</button>
+                </div>
+              </div>
+              {opsAuthRequired && <div className="empty-list card-panel"><ShieldCheck size={20} /><span>Enter the ops password to view analytics.</span><button className="button button-dark" onClick={() => setPasswordOpen(true)}>Enter Ops password</button></div>}
+              {analyticsData && <>
+                <div className="metric-grid">
+                  <Metric icon={<PackageCheck size={17} />} label="Avoided RTO freight" value={`₹${analyticsData.roi.estimated_rto_savings_inr.toLocaleString("en-IN")}`} hint={`Range ₹${analyticsData.roi.estimated_rto_savings_low_inr.toLocaleString("en-IN")}–₹${analyticsData.roi.estimated_rto_savings_high_inr.toLocaleString("en-IN")}`} tone="green" />
+                  <Metric icon={<Activity size={17} />} label="Net savings" value={`₹${analyticsData.roi.net_savings_inr.toLocaleString("en-IN")}`} hint={`${analyticsData.roi.roi_multiple}× ROI vs ₹${analyticsData.roi.estimated_cost_inr.toFixed(2)} est. cost`} tone="blue" />
+                  <Metric icon={<Clock3 size={17} />} label="Reply / rescue rate" value={`${analyticsData.rescue_rate_pct}%`} hint={`${analyticsData.reply_rate_pct}% replied · ${analyticsData.rto_rate_pct}% RTO`} tone="amber" />
+                  <Metric icon={<ShieldCheck size={17} />} label="TMS write health" value={`${analyticsData.tms_health.confirmation_rate_pct}%`} hint={`${analyticsData.tms_health.lost_response_reconciled} reconciled · ${analyticsData.tms_health.uncertain_pending} pending`} tone="violet" />
+                </div>
+
+                {execBrief && <div className="card-panel brief-card">
+                  <div className="card-head"><h3><Sparkles size={14} /> Executive brief</h3><span className="state-pill resolved">{execBrief.mode === "llm" ? "AI brief (0 PII)" : "Rule-based brief (0 PII)"}</span></div>
+                  <pre>{execBrief.brief}</pre>
+                </div>}
+
+                <div className="analytics-grid-2">
+                  <div className="card-panel">
+                    <div className="card-head"><h3>Rescue funnel</h3><small>{analyticsData.total_ndrs} total NDRs</small></div>
+                    <div className="funnel-list">
+                      {analyticsData.funnel.map((step) => <div className="funnel-row" key={step.stage}>
+                        <span>{step.stage}</span>
+                        <div className="bar-track"><div className="bar-fill" style={{ width: `${Math.max(step.pct, step.count > 0 ? 3 : 0)}%` }} /></div>
+                        <strong>{step.count}</strong>
+                        <small>{step.pct}%</small>
+                      </div>)}
+                    </div>
+                  </div>
+
+                  <div className="card-panel">
+                    <div className="card-head"><h3>TMS integration &amp; safety</h3><small>Live operational counters</small></div>
+                    <div className="health-grid">
+                      <div><small>Confirmed writes</small><strong>{analyticsData.tms_health.confirmed_writes} / {analyticsData.tms_health.total_writes}</strong></div>
+                      <div><small>Lost-response reconciled</small><strong>{analyticsData.tms_health.lost_response_reconciled}</strong></div>
+                      <div><small>Retries recovered</small><strong>{analyticsData.tms_health.retried_recovered}</strong></div>
+                      <div><small>Uncertain pending</small><strong>{analyticsData.tms_health.uncertain_pending}</strong></div>
+                      <div><small>Pincode checks (bad/err)</small><strong>{analyticsData.tms_health.pincode_checks} ({analyticsData.tms_health.pincode_unserviceable}/{analyticsData.tms_health.pincode_unavailable})</strong></div>
+                      <div><small>Webhooks / Voice / Blocks</small><strong>{analyticsData.tms_health.webhook_receipts} / {analyticsData.tms_health.voice_calls_requested} / {analyticsData.tms_health.brand_policy_blocks}</strong></div>
+                    </div>
+                    <div className="sla-strip">
+                      <span>Open SLA aging:</span>
+                      <b className="sla-ok">&lt;30m: {analyticsData.sla_aging_open.under_30m}</b>
+                      <b className="sla-mid">30m–2h: {analyticsData.sla_aging_open["30m_to_2h"]}</b>
+                      <b className="sla-warn">2–6h: {analyticsData.sla_aging_open["2h_to_6h"]}</b>
+                      <b className="sla-bad">&gt;6h: {analyticsData.sla_aging_open.over_6h}</b>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="card-panel">
+                  <div className="card-head"><h3>Actionable insights</h3><small>Generated strictly from aggregate metrics</small></div>
+                  <div className="insight-list">
+                    {analyticsData.insights.map((ins, idx) => <div className={`insight-item ${ins.severity}`} key={`${ins.title}-${idx}`}>
+                      <strong>{ins.title}</strong><p>{ins.detail}</p>
+                    </div>)}
+                  </div>
+                </div>
+
+                <div className="analytics-grid-2">
+                  <BreakdownTable title="By failure reason" rows={analyticsData.by_reason} labelFn={(k) => reasonLabels[k] || humanize(k)} />
+                  <BreakdownTable title="By language" rows={analyticsData.by_language} labelFn={(k) => k.toUpperCase()} />
+                </div>
+
+                <BreakdownTable title="Top brands (by NDR volume)" rows={analyticsData.by_brand} labelFn={(k) => k} />
+              </>}
             </section>
           ) : (
             <section className="chat-page">
@@ -552,7 +808,13 @@ function App() {
                       <div ref={endRef} />
                     </div>
                     <form className="sim-compose" onSubmit={(e) => void sendMessage(e)}>
-                      <input value={draft} onChange={(e) => setDraft(e.target.value)} placeholder={selected.opted_out ? "This customer has opted out" : "Type a customer reply…"} disabled={selected.opted_out || loading || ["resolved", "closed_refused", "human", "handed_to_ops"].includes(selected.state)} />
+                      <input value={draft} onChange={(e) => setDraft(e.target.value)} placeholder={
+                        selected.opted_out ? "This customer has opted out"
+                          : selected.state === "resolved" ? "Conversation resolved — choose an active NDR"
+                            : selected.state === "closed_refused" ? "Conversation closed — choose an active NDR"
+                              : ["human", "handed_to_ops"].includes(selected.state) ? "Handed to ops — choose an active NDR"
+                                : "Type a customer reply…"
+                      } disabled={selected.opted_out || loading || ["resolved", "closed_refused", "human", "handed_to_ops"].includes(selected.state)} />
                       <button className="send-btn" type="submit" disabled={selected.opted_out || !draft.trim() || loading || ["resolved", "closed_refused", "human", "handed_to_ops"].includes(selected.state)}><Send size={16} /></button>
                     </form>
                     <div className="sim-note"><ShieldCheck size={13} />{aiInterpretationEnabled
@@ -574,10 +836,36 @@ function App() {
         <h2>Brand rules</h2>
         <p>Configure tone, allowed actions, and supported languages per D2C brand. Opt-out is always allowed.</p>
         <form className="brand-form" onSubmit={(e) => void saveBrandConfig(e)}>
-          <input value={brandFormName} onChange={(e) => setBrandFormName(e.target.value)} placeholder="Brand name (e.g. Nyra Skincare)" required />
-          <input value={brandFormTone} onChange={(e) => setBrandFormTone(e.target.value)} placeholder="Tone (e.g. warm and concise)" />
-          <div className="checkbox-row"><span>Actions:</span>{ALL_ACTIONS.map((action) => <label key={action}><input type="checkbox" checked={brandFormActions.includes(action)} onChange={() => toggleListValue(brandFormActions, action, setBrandFormActions)} />{humanize(action)}</label>)}</div>
-          <div className="checkbox-row"><span>Languages:</span>{ALL_LANGUAGES.map((lang) => <label key={lang}><input type="checkbox" checked={brandFormLangs.includes(lang)} onChange={() => toggleListValue(brandFormLangs, lang, setBrandFormLangs)} />{lang.toUpperCase()}</label>)}</div>
+          <div className="brand-field">
+            <label htmlFor="brand-name-input">Brand name</label>
+            <input id="brand-name-input" list="brand-options" value={brandFormName} onChange={(e) => setBrandFormName(e.target.value)} placeholder="Select or type a brand (e.g. Wakefit)" required />
+          </div>
+          <div className="brand-field">
+            <label htmlFor="brand-tone-input">Tone</label>
+            <input id="brand-tone-input" value={brandFormTone} onChange={(e) => setBrandFormTone(e.target.value)} placeholder="e.g. warm and concise" />
+          </div>
+          <div className="checkbox-row">
+            <span>Actions</span>
+            <div className="checkbox-options">
+              {ALL_ACTIONS.map((action) => (
+                <label key={action}>
+                  <input type="checkbox" checked={brandFormActions.includes(action)} onChange={() => toggleListValue(brandFormActions, action, setBrandFormActions)} />
+                  {action === "rto" ? "RTO" : humanize(action)}
+                </label>
+              ))}
+            </div>
+          </div>
+          <div className="checkbox-row">
+            <span>Languages</span>
+            <div className="checkbox-options">
+              {ALL_LANGUAGES.map((lang) => (
+                <label key={lang}>
+                  <input type="checkbox" checked={brandFormLangs.includes(lang)} onChange={() => toggleListValue(brandFormLangs, lang, setBrandFormLangs)} />
+                  {lang === "en" ? "English" : lang === "hi" ? "Hindi" : lang === "ta" ? "Tamil" : "Hinglish"}
+                </label>
+              ))}
+            </div>
+          </div>
           <button className="button button-dark" type="submit"><Check size={14} /> Save brand rule</button>
         </form>
         <div className="brand-list">
@@ -607,13 +895,45 @@ function Metric({ icon, label, value, hint, tone }: { icon: ReactNode; label: st
   return <article className="metric-card"><div className={`metric-icon ${tone}`}>{icon}</div><div className="metric-label">{label}</div><strong>{value}</strong><small>{hint}</small></article>;
 }
 
+function BreakdownTable({ title, rows, labelFn }: { title: string; rows: AnalyticsBucket[]; labelFn: (key: string) => string }) {
+  return <div className="card-panel">
+    <div className="card-head"><h3>{title}</h3><small>{rows.length} group(s)</small></div>
+    <div className="table-scroll">
+      <table className="analytics-table">
+        <thead><tr><th>Segment</th><th>Total</th><th>Rescued</th><th>RTO</th><th>Rescue %</th><th>Avg msgs</th><th>Median TTR</th></tr></thead>
+        <tbody>
+          {rows.map((r) => <tr key={r.key}>
+            <td><strong>{labelFn(r.key)}</strong></td>
+            <td>{r.total}</td>
+            <td>{r.rescued}</td>
+            <td>{r.rto_confirmed}</td>
+            <td><div className="inline-bar"><div className="bar-track"><div className="bar-fill" style={{ width: `${r.rescue_rate_pct}%` }} /></div><span>{r.rescue_rate_pct}%</span></div></td>
+            <td>{r.avg_messages}</td>
+            <td>{r.median_ttr_minutes == null ? "—" : `${r.median_ttr_minutes}m`}</td>
+          </tr>)}
+          {!rows.length && <tr><td colSpan={7} style={{ textAlign: "center", color: "#98a29c" }}>No data yet</td></tr>}
+        </tbody>
+      </table>
+    </div>
+  </div>;
+}
+
 function ConversationRow({ item, active, onClick }: { item: Conversation; active: boolean; onClick: () => void }) {
+  const badge = item.takeover ? "HUMAN"
+    : item.opted_out ? "OPT-OUT"
+      : item.state === "resolved" ? "DONE"
+        : item.state === "handed_to_ops" ? "ESCALATED"
+          : (item.cod_amount && item.cod_amount >= 1500) ? `₹${item.cod_amount}`
+            : item.language.toUpperCase();
+  const badgeClass = item.takeover ? "human"
+    : item.state === "resolved" ? "done"
+      : (item.state === "handed_to_ops" || item.opted_out) ? "urgent" : "";
   return <button className={`conversation-row ${active ? "selected" : ""}`} onClick={onClick}>
     <span className="avatar avatar-list">{initials(item.customer_name)}</span><span className="row-content">
       <span className="row-title"><b>{item.customer_name}</b><time>{when(item.updated_at)}</time></span>
-      <span className="row-subtitle">{item.awb} <span>·</span> {reasonLabels[item.reason_code] || humanize(item.reason_code)}</span>
+      <span className="row-subtitle">{item.awb} <span>·</span> {reasonLabels[item.reason_code] || humanize(item.reason_code)}{item.reminder_sent ? " · Reminded" : ""}</span>
       <span className="row-preview">{item.last_message || humanize(item.state)}</span>
-    </span><span className={`row-state ${item.takeover ? "human" : item.state === "resolved" ? "done" : ""}`}>{item.takeover ? "HUMAN" : item.state === "resolved" ? "DONE" : item.language.toUpperCase()}</span>
+    </span><span className={`row-state ${badgeClass}`}>{badge}</span>
   </button>;
 }
 
