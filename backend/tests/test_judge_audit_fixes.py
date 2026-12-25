@@ -89,3 +89,30 @@ def test_brand_filter_runs_before_limit_and_csv_neutralizes_formulas():
         assert exported.status_code == 200
         # Formula-injection cell must be prefixed with a single quote.
         assert f"'{target_brand}" in exported.text
+
+
+def test_address_missing_only_landmark_gives_specific_prompt():
+    conv_id = f"test-addr-lm-{uuid.uuid4().hex}"
+    with TestClient(app) as client:
+        client.post("/api/eval/conversations", json={
+            "conversation_id": conv_id,
+            "reason_code": "ADDRESS_ISSUE",
+            "language": "en",
+        })
+        res = client.post(
+            f"/api/eval/conversations/{conv_id}/messages",
+            json={"text": "House no 430/1, baherilwada keri sattari goa , 403505"},
+        ).json()
+        assert res["state"] == "collecting"
+        assert "430/1" in res["reply"]
+        assert "403505" in res["reply"]
+        assert "landmark" in res["reply"].lower()
+        assert "house or flat number" not in res["reply"].lower()
+
+        # Sending only the landmark completes the address!
+        step2 = client.post(
+            f"/api/eval/conversations/{conv_id}/messages",
+            json={"text": "near Mahadev Temple"},
+        ).json()
+        assert step2["state"] == "confirming"
+        assert step2["conversation"]["pending_action"]["pincode"] == "403505"

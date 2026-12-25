@@ -454,6 +454,28 @@ def merge_address_fields(candidate: dict | None, previous: dict) -> dict:
     return merged
 
 
+def missing_address_reply(candidate: dict, language: str) -> str:
+    missing = set(candidate.get("missing_fields") or [])
+    line1 = str(candidate.get("line1") or "").strip()
+    pincode = str(candidate.get("pincode") or "").strip()
+    landmark = str(candidate.get("landmark") or "").strip()
+    if missing == {"landmark"}:
+        have = f" ({line1}, {pincode})" if line1 and pincode else ""
+        return {
+            "hi": f"धन्यवाद, पता मिल गया{have}। कृपया केवल पास की जगह (लैंडमार्क) भेजें, जैसे: पास में मंदिर या मेट्रो स्टेशन।",
+            "ta": f"நன்றி, முகவரி கிடைத்தது{have}. அருகிலுள்ள அடையாளத்தை (landmark) மட்டும் அனுப்புங்கள், எ.கா: கோவில் அருகில்.",
+            "hinglish": f"Thanks, address mil gaya{have}. Sirf ek landmark bhej dijiye (jaise: near Temple ya opp Metro).",
+        }.get(language, f"Thanks, I have your house address and pincode{have}. Please share only a nearby landmark (for example: near City Mall or opp Temple).")
+    if missing == {"house_number"}:
+        have = f" ({landmark}, {pincode})" if landmark and pincode else ""
+        return {
+            "hi": f"धन्यवाद, लैंडमार्क और पिनकोड मिल गए{have}। कृपया केवल घर या फ्लैट नंबर भेजें।",
+            "ta": f"நன்றி, அடையாளமும் அஞ்சல் குறியீடும் கிடைத்தது{have}. வீட்டு அல்லது பிளாட் எண்ணை மட்டும் அனுப்புங்கள்.",
+            "hinglish": f"Thanks, landmark aur pincode mil gaye{have}. Sirf house ya flat number bhej dijiye.",
+        }.get(language, f"Thanks, I have your landmark and pincode{have}. Please share only the house or flat number.")
+    return policy_reply("ADDRESS_ISSUE", language, "address_missing")
+
+
 def valid_pending_delivery_date(action: dict) -> bool:
     try:
         target = datetime.fromisoformat(str(action.get("delivery_date") or "")).date()
@@ -850,7 +872,7 @@ def process_customer_message(db: Session, conversation: Conversation, text: str,
                 reply = policy_reply(reason, language, "pincode", pincode=str(candidate.get("invalid_pincode")))
             elif candidate.get("missing_fields"):
                 conversation.pending_action = candidate
-                reply = policy_reply(reason, language, "address_missing")
+                reply = missing_address_reply(candidate, language)
             elif candidate.get("action") == "reattempt" and (
                 candidate.get("day_offset") is not None
                 and not valid_pending_delivery_date(candidate)
