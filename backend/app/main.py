@@ -476,6 +476,29 @@ def missing_address_reply(candidate: dict, language: str) -> str:
     return policy_reply("ADDRESS_ISSUE", language, "address_missing")
 
 
+def missing_reattempt_reply(candidate: dict, language: str) -> str:
+    has_day = candidate.get("day_offset") is not None and bool(candidate.get("delivery_date"))
+    has_slot = bool(candidate.get("slot"))
+    if has_day and not has_slot:
+        try:
+            day_label = datetime.fromisoformat(str(candidate["delivery_date"])).strftime("%a %d %b")
+        except ValueError:
+            day_label = "that day"
+        return {
+            "hi": f"धन्यवाद, {day_label} नोट कर लिया है। कृपया समय चुनें: सुबह, दोपहर या शाम।",
+            "ta": f"நன்றி, {day_label} குறித்துவிட்டோம். காலை, மதியம் அல்லது மாலை நேரத்தைத் தேர்ந்தெடுக்கவும்.",
+            "hinglish": f"Thanks, {day_label} note kar liya hai. Please slot choose kijiye: morning, afternoon ya evening.",
+        }.get(language, f"Thanks, I have {day_label}. Please pick a slot: morning, afternoon, or evening.")
+    if has_slot and not has_day:
+        slot = str(candidate["slot"])
+        return {
+            "hi": f"धन्यवाद, {slot} समय नोट कर लिया है। {available_delivery_days_text(language)}",
+            "ta": f"நன்றி, {slot} நேரம் குறித்துவிட்டோம். {available_delivery_days_text(language)}",
+            "hinglish": f"Thanks, {slot} slot note kar liya hai. {available_delivery_days_text(language)}",
+        }.get(language, f"Thanks, I have the {slot} slot. {available_delivery_days_text(language)}")
+    return policy_reply("CUSTOMER_NOT_REACHABLE", language, "reattempt_prompt")
+
+
 def valid_pending_delivery_date(action: dict) -> bool:
     try:
         target = datetime.fromisoformat(str(action.get("delivery_date") or "")).date()
@@ -727,7 +750,7 @@ def process_customer_message(db: Session, conversation: Conversation, text: str,
                 candidate["slot"] = slot
             conversation.pending_action = candidate
             if candidate.get("day_offset") is None or candidate.get("slot") is None:
-                reply = policy_reply(reason, language, "reattempt_prompt")
+                reply = missing_reattempt_reply(candidate, language)
             elif not valid_pending_delivery_date(candidate):
                 reply = available_delivery_days_text(language)
                 conversation.state = "collecting"
@@ -884,7 +907,7 @@ def process_customer_message(db: Session, conversation: Conversation, text: str,
             ):
                 conversation.pending_action = candidate
                 conversation.state = "collecting"
-                reply = policy_reply(reason, language, "reattempt_prompt")
+                reply = missing_reattempt_reply(candidate, language)
             elif candidate.get("action") == "address_update":
                 service_status = check_pincode_serviceability(candidate["pincode"], api_key)
                 append_timeline(db, conversation.ndr.awb, "pincode_checked", {

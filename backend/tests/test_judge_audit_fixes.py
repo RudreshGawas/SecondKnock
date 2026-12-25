@@ -116,3 +116,23 @@ def test_address_missing_only_landmark_gives_specific_prompt():
         ).json()
         assert step2["state"] == "confirming"
         assert step2["conversation"]["pending_action"]["pincode"] == "403505"
+
+
+def test_reattempt_with_only_day_asks_only_for_slot(monkeypatch):
+    monkeypatch.setattr(main.agent, "today_ist", lambda: date(2026, 12, 25))
+    conv_id = f"test-only-day-{uuid.uuid4().hex}"
+    with TestClient(app) as client:
+        client.post("/api/eval/conversations", json={
+            "conversation_id": conv_id,
+            "reason_code": "COD_NOT_READY",
+            "language": "en",
+        })
+        res = client.post(
+            f"/api/eval/conversations/{conv_id}/messages",
+            json={"text": "ok mon 28 dec"},
+        ).json()
+        assert res["state"] == "collecting"
+        assert "Mon 28 Dec" in res["reply"]
+        assert "slot" in res["reply"].lower()
+        assert "next 3 days" not in res["reply"].lower()
+        assert len(res["quick_replies"]) == 3
