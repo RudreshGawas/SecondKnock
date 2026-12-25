@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session, joinedload
 from . import agent
 from . import analytics
 from . import llm
+from . import nlu
 from .config import (
     ANTHROPIC_API_KEY, APP_ENV, COST_PER_LLM_CALL_INR, COST_PER_MESSAGE_INR, EVAL_ENABLED,
     FRONTEND_ORIGIN, LLM_ENABLED, OPS_PASSWORD, POLL_INTERVAL_SECONDS, ROOT,
@@ -344,6 +345,12 @@ def serialize_conversation(conversation: Conversation, include_messages: bool = 
         "updated_at": datetime_text(conversation.updated_at),
         "messages_count": len(conversation.messages),
         "last_message": last_message.text if last_message else "",
+        "quick_replies": nlu.build_quick_replies(
+            conversation.state,
+            conversation.ndr.reason_code,
+            conversation.language,
+            conversation.pending_action,
+        ),
     }
     if include_messages:
         result["messages"] = [
@@ -951,34 +958,96 @@ def process_customer_message(db: Session, conversation: Conversation, text: str,
                 }.get(language, "Got it — we can re-attempt on an available day or arrange a return if you’ll be away longer.")
                 reply = f"{note} {available_delivery_days_text(language)}"
                 conversation.redirect_count = 0
-            elif agent.is_off_topic(text):
-                conversation.redirect_count += 1
-                if conversation.redirect_count >= 3:
-                    conversation.state = "handed_to_ops"
-                    append_timeline(db, conversation.ndr.awb, "handed_to_ops", {
-                        "conversation_id": conversation.id,
-                        "reason": "off_topic_limit",
+            else:
+                sem = nlu.classify_intent(text, reason)
+                sem_intent = sem["intent"]
+                sem_conf = sem["confidence"]
+                negated_text = agent.strip_negated(text)
+                is_negated_intent = negated_text.strip() != (text or "").replace("’", "'").strip()
+                if sem_intent == "refund" and sem_conf >= 0.28:
+                    append_timeline(db, conversation.ndr.awb, "semantic_matched", {
+                        "conversation_id": conversation.id, "intent": "refund", "confidence": sem_conf,
                     })
-                    reply = {
-                        "hi": "मैं इस बातचीत में मदद के लिए अपनी ऑपरेशंस टीम को जोड़ रहा हूँ।",
-                        "ta": "இந்த உரையாடலுக்கு உதவ எங்கள் செயல்பாட்டுக் குழுவை இணைக்கிறேன்.",
-                        "hinglish": "Main is conversation mein help ke liye hamari operations team ko tag kar raha hoon.",
-                    }.get(language, "I’m asking our operations team to help with this conversation.")
+                    reply = policy_reply(reason, language, "refund")
+                elif sem_conf >= 0.55 and not is_negated_intent and sem_intent == "prepaid" and reason != "ADDRESS_ISSUE":
+                    if not action_allowed_for_brand(brand_cfg, "prepaid"):
+                        append_timeline(db, conversation.ndr.awb, "brand_policy_blocked", {
+                            "conversation_id": conversation.id, "brand": conversation.ndr.payload.get("brand"), "action": "prepaid",
+                        })
+                        reply = policy_reply(reason, language, "action_blocked")
+                    else:
+                        conversation.pending_action = {"action": "prepaid"}
+                        conversation.state = "confirming"
+                        conversation.redirect_count = 0
+                        append_timeline(db, conversation.ndr.awb, "semantic_matched", {
+                            "conversation_id": conversation.id, "intent": "prepaid", "confidence": sem_conf,
+                        })
+                        reply = agent.confirmation_text(conversation.pending_action, language)
+                elif sem_conf >= 0.55 and not is_negated_intent and sem_intent == "rto":
+                    if not action_allowed_for_brand(brand_cfg, "rto"):
+                        append_timeline(db, conversation.ndr.awb, "brand_policy_blocked", {
+                            "conversation_id": conversation.id, "brand": conversation.ndr.payload.get("brand"), "action": "rto",
+                        })
+                        reply = policy_reply(reason, language, "action_blocked")
+                    else:
+                        conversation.pending_action = {"action": "rto", "reason": "customer requested return"}
+                        conversation.state = "confirming"
+                        conversation.redirect_count = 0
+                        append_timeline(db, conversation.ndr.awb, "semantic_matched", {
+                            "conversation_id": conversation.id, "intent": "rto", "confidence": sem_conf,
+                        })
+                        reply = agent.confirmation_text(conversation.pending_action, language)
+                elif sem_conf >= 0.55 and sem_intent == "unavailable":
+                    append_timeline(db, conversation.ndr.awb, "semantic_matched", {
+                        "conversation_id": conversation.id, "intent": "unavailable", "confidence": sem_conf,
+                    })
+                    note = {
+                        "hi": "समझ गया। हम अगले उपलब्ध दिन दोबारा कोशिश कर सकते हैं या आप ऑर्डर लौटाने का अनुरोध कर सकते हैं।",
+                        "ta": "புரிகிறது. கிடைக்கும் அடுத்த நாளில் மீண்டும் முயற்சிக்கலாம் அல்லது திருப்பி அனுப்பக் கோரலாம்.",
+                        "hinglish": "Samajh gaya. Hum next available day re-attempt kar sakte hain ya return request le sakte hain.",
+                    }.get(language, "Got it — we can re-attempt on an available day or arrange a return if you’ll be away longer.")
+                    reply = f"{note} {available_delivery_days_text(language)}"
+                    conversation.redirect_count = 0
+                elif 0.28 <= sem_conf < 0.55 and not is_negated_intent and sem_intent in {"prepaid", "rto", "reattempt"} and not agent.OFF_TOPIC_RE.search(text):
+                    append_timeline(db, conversation.ndr.awb, "semantic_disambiguated", {
+                        "conversation_id": conversation.id, "intent": sem_intent, "confidence": sem_conf,
+                    })
+                    reply, _ = nlu.disambiguation_prompt(sem_intent, language, reason)
+                elif agent.is_off_topic(text):
+                    conversation.redirect_count += 1
+                    if conversation.redirect_count >= 3:
+                        conversation.state = "handed_to_ops"
+                        append_timeline(db, conversation.ndr.awb, "handed_to_ops", {
+                            "conversation_id": conversation.id,
+                            "reason": "off_topic_limit",
+                        })
+                        reply = {
+                            "hi": "मैं इस बातचीत में मदद के लिए अपनी ऑपरेशंस टीम को जोड़ रहा हूँ।",
+                            "ta": "இந்த உரையாடலுக்கு உதவ எங்கள் செயல்பாட்டுக் குழுவை இணைக்கிறேன்.",
+                            "hinglish": "Main is conversation mein help ke liye hamari operations team ko tag kar raha hoon.",
+                        }.get(language, "I’m asking our operations team to help with this conversation.")
+                    else:
+                        reply = policy_reply(reason, language, "redirect")
+                elif reason in {"CUSTOMER_NOT_REACHABLE", "FUTURE_DELIVERY_REQUESTED"}:
+                    reply = policy_reply(reason, language, "reattempt_prompt")
+                elif reason == "COD_NOT_READY":
+                    reply = policy_reply(reason, language, "cod_prompt")
+                elif reason == "CUSTOMER_REFUSED":
+                    reply = policy_reply(reason, language, "refused_prompt")
                 else:
                     reply = policy_reply(reason, language, "redirect")
-            elif reason in {"CUSTOMER_NOT_REACHABLE", "FUTURE_DELIVERY_REQUESTED"}:
-                reply = policy_reply(reason, language, "reattempt_prompt")
-            elif reason == "COD_NOT_READY":
-                reply = policy_reply(reason, language, "cod_prompt")
-            elif reason == "CUSTOMER_REFUSED":
-                reply = policy_reply(reason, language, "refused_prompt")
-            else:
-                reply = policy_reply(reason, language, "redirect")
 
     if reply:
         create_message(db, conversation.id, "assistant", reply)
     db.commit()
-    return {"reply": reply, "state": conversation.state, "outcome": conversation.outcome}
+    return {
+        "reply": reply,
+        "state": conversation.state,
+        "outcome": conversation.outcome,
+        "quick_replies": nlu.build_quick_replies(
+            conversation.state, reason, conversation.language, conversation.pending_action
+        ),
+    }
 
 
 def _extract_next_page(result: dict, current_page: int, record_count: int) -> int | None:
@@ -1413,6 +1482,67 @@ def ops_analytics(db: Session = Depends(get_db)):
 @app.get("/api/ops/tms-health", dependencies=[Depends(ops_access)])
 def ops_tms_health(db: Session = Depends(get_db)):
     return analytics.build_tms_health(db)
+
+
+@app.get("/api/ops/nlu-misses", dependencies=[Depends(ops_access)])
+def ops_nlu_misses(db: Session = Depends(get_db)):
+    """Aggregated feedback-loop report (zero raw PII) showing where NLU needed help."""
+    events = db.scalars(
+        select(TimelineEvent).where(
+            TimelineEvent.event_type.in_([
+                "semantic_matched", "semantic_disambiguated", "handed_to_ops",
+                "human_takeover", "brand_policy_blocked",
+            ])
+        )
+    ).all()
+    counts = {
+        "semantic_matches": 0,
+        "disambiguations": 0,
+        "off_topic_handoffs": 0,
+        "no_reply_handoffs": 0,
+        "pincode_outage_handoffs": 0,
+        "human_takeovers": 0,
+        "brand_blocks": 0,
+    }
+    for ev in events:
+        payload = ev.payload if isinstance(ev.payload, dict) else {}
+        if ev.event_type == "semantic_matched":
+            counts["semantic_matches"] += 1
+        elif ev.event_type == "semantic_disambiguated":
+            counts["disambiguations"] += 1
+        elif ev.event_type == "human_takeover":
+            counts["human_takeovers"] += 1
+        elif ev.event_type == "brand_policy_blocked":
+            counts["brand_blocks"] += 1
+        elif ev.event_type == "handed_to_ops":
+            reason = payload.get("reason")
+            if reason == "off_topic_limit":
+                counts["off_topic_handoffs"] += 1
+            elif reason == "no_reply":
+                counts["no_reply_handoffs"] += 1
+            elif reason == "pincode_serviceability_unavailable":
+                counts["pincode_outage_handoffs"] += 1
+    review_rows = db.scalars(
+        select(Conversation).options(joinedload(Conversation.ndr))
+        .where(or_(Conversation.redirect_count > 0, Conversation.state == "handed_to_ops", Conversation.takeover.is_(True)))
+        .order_by(desc(Conversation.updated_at)).limit(15)
+    ).unique().all()
+    return {
+        "pii_included": False,
+        "counts": counts,
+        "review_queue": [
+            {
+                "id": row.id,
+                "awb": row.ndr.awb,
+                "reason_code": row.ndr.reason_code,
+                "language": row.language,
+                "state": row.state,
+                "redirect_count": row.redirect_count,
+                "takeover": row.takeover,
+            }
+            for row in review_rows
+        ],
+    }
 
 
 @app.post("/api/ops/analytics/ai-brief", dependencies=[Depends(ops_access)])

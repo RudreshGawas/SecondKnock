@@ -7,6 +7,7 @@ import {
 
 const API = import.meta.env.VITE_API_BASE_URL || "";
 type Message = { id: number; sender: string; text: string; created_at: string };
+type QuickReply = { label: string; value: string };
 type TimelineEntry = { event_type: string; payload: Record<string, unknown>; created_at: string };
 type AuditWrite = { idempotency_key: string; action: string; payload: Record<string, unknown>; status: string; attempts: number };
 type AuditSummary = {
@@ -22,7 +23,7 @@ type Conversation = {
   phone_masked: string; city: string; cod_amount?: number | null;
   attempt_no?: number | null; courier_remark?: string | null; payment_link?: string | null;
   created_at: string; updated_at: string; messages_count: number; last_message?: string;
-  messages?: Message[]; chat_token?: string;
+  messages?: Message[]; chat_token?: string; quick_replies?: QuickReply[];
 };
 type Metrics = {
   total: number; contacted: number; contacted_rate: number; resolved: number; rescued: number;
@@ -122,6 +123,10 @@ function App() {
   const [timeline, setTimeline] = useState<TimelineEntry[]>([]);
   const [audit, setAudit] = useState<AuditSummary | null>(null);
   const [analyticsData, setAnalyticsData] = useState<AnalyticsData | null>(null);
+  const [nluMisses, setNluMisses] = useState<{
+    counts: Record<string, number>;
+    review_queue: { id: string; awb: string; reason_code: string; language: string; state: string; redirect_count: number }[];
+  } | null>(null);
   const [execBrief, setExecBrief] = useState<{ mode: string; brief: string } | null>(null);
   const [briefLoading, setBriefLoading] = useState(false);
   const [brandOptions, setBrandOptions] = useState<string[]>([]);
@@ -207,12 +212,14 @@ function App() {
 
   const loadAnalytics = useCallback(async () => {
     try {
-      const [data, brandsRes] = await Promise.all([
+      const [data, brandsRes, missesRes] = await Promise.all([
         request<AnalyticsData>("/api/ops/analytics"),
         request<{ brands: string[] }>("/api/ops/brands-list").catch(() => ({ brands: [] })),
+        request<{ counts: Record<string, number>; review_queue: { id: string; awb: string; reason_code: string; language: string; state: string; redirect_count: number }[] }>("/api/ops/nlu-misses").catch(() => null),
       ]);
       setAnalyticsData(data);
       setBrandOptions(brandsRes.brands);
+      if (missesRes) setNluMisses(missesRes);
       setOpsAuthRequired(false);
       setError("");
     } catch (e) {
@@ -324,10 +331,9 @@ function App() {
       .catch(() => setTmsMode("unavailable"));
   }, []);
 
-  async function sendMessage(event: FormEvent) {
-    event.preventDefault();
-    if (!draft.trim() || !selectedId || loading) return;
-    const text = draft.trim();
+  async function sendTextMessage(rawText: string) {
+    if (!rawText.trim() || !selectedId || loading) return;
+    const text = rawText.trim();
     setDraft("");
     setLoading(true);
     setSendingText(text);
@@ -337,6 +343,7 @@ function App() {
         if (!token) throw new Error("This conversation has no valid customer chat link.");
         setSelected((current) => current ? {
           ...current,
+          quick_replies: [],
           messages: [...(current.messages || []), {
             id: -Date.now(), sender: "customer", text, created_at: new Date().toISOString(),
           }],
@@ -375,6 +382,11 @@ function App() {
         void loadOpsDetail();
       }
     }
+  }
+
+  async function sendMessage(event: FormEvent) {
+    event.preventDefault();
+    await sendTextMessage(draft);
   }
 
   async function selectConversation(id: string) {
@@ -792,6 +804,17 @@ function App() {
                 </div>
 
                 <BreakdownTable title="Top brands (by NDR volume)" rows={analyticsData.by_brand} labelFn={(k) => k} />
+
+                {nluMisses && <div className="card-panel">
+                  <div className="card-head"><h3>NLU confidence &amp; weekly learning loop</h3><small>Zero PII · Local semantic matcher + feedback queue</small></div>
+                  <div className="sla-strip" style={{ marginTop: 0 }}>
+                    <b className="sla-ok">Semantic matches: {nluMisses.counts.semantic_matches ?? 0}</b>
+                    <b className="sla-mid">Disambiguations: {nluMisses.counts.disambiguations ?? 0}</b>
+                    <b className="sla-warn">Off-topic handoffs: {nluMisses.counts.off_topic_handoffs ?? 0}</b>
+                    <b className="sla-warn">Human takeovers: {nluMisses.counts.human_takeovers ?? 0}</b>
+                    <b className="sla-bad">Brand blocks: {nluMisses.counts.brand_blocks ?? 0}</b>
+                  </div>
+                </div>}
               </>}
             </section>
           ) : (
@@ -814,6 +837,15 @@ function App() {
                         <div className="chat-status-banner">{selected.state === "resolved" ? "Your delivery request is complete." : selected.state === "opted_out" ? "You have opted out of further messages." : selected.state === "closed_refused" ? "This conversation is closed." : "An operations team member will help you here."}</div>}
                       <div ref={endRef} />
                     </div>
+                    {selected.quick_replies && selected.quick_replies.length > 0 && !selected.opted_out && !loading && (
+                      <div className="quick-reply-bar">
+                        {selected.quick_replies.map((btn) => (
+                          <button type="button" key={btn.label} onClick={() => void sendTextMessage(btn.value)}>
+                            {btn.label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                     <form className="sim-compose" onSubmit={(e) => void sendMessage(e)}>
                       <input value={draft} onChange={(e) => setDraft(e.target.value)} placeholder={
                         selected.opted_out ? "This customer has opted out"
