@@ -1304,6 +1304,12 @@ def eval_send(conversation_id: str, body: MessageInput, x_tms_api_key: str | Non
     }
 
 
+def _csv_safe(value: Any) -> Any:
+    if isinstance(value, str) and value and value[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
+
+
 @app.get("/api/ops/conversations", dependencies=[Depends(ops_access)])
 def ops_list(status: str | None = None, reason: str | None = None, language: str | None = None,
              brand: str | None = None, query: str | None = None, limit: int = 100, offset: int = 0,
@@ -1322,11 +1328,17 @@ def ops_list(status: str | None = None, reason: str | None = None, language: str
         stmt = stmt.where(Conversation.ndr.has(
             or_(NdrEvent.awb.ilike(pattern), NdrEvent.ndr_id.ilike(pattern))
         ))
-    stmt = stmt.order_by(desc(Conversation.updated_at)).offset(max(offset, 0)).limit(min(max(limit, 1), 250))
-    rows = db.scalars(stmt).unique().all()
+    stmt = stmt.order_by(desc(Conversation.updated_at))
+    safe_offset = max(offset, 0)
+    safe_limit = min(max(limit, 1), 250)
     if brand:
+        # Filter brand across the full matching set before paginating so older brand NDRs are never hidden.
         needle = brand.strip().lower()
-        rows = [row for row in rows if str(row.ndr.payload.get("brand") or "").strip().lower() == needle]
+        all_rows = db.scalars(stmt).unique().all()
+        filtered = [row for row in all_rows if str(row.ndr.payload.get("brand") or "").strip().lower() == needle]
+        rows = filtered[safe_offset:safe_offset + safe_limit]
+    else:
+        rows = db.scalars(stmt.offset(safe_offset).limit(safe_limit)).unique().all()
     return [serialize_conversation(row) for row in rows]
 
 
@@ -1433,8 +1445,8 @@ def ops_export_csv(
         stmt = stmt.where(Conversation.ndr.has(NdrEvent.reason_code == reason))
     if language:
         stmt = stmt.where(Conversation.language == language)
-    stmt = stmt.order_by(desc(Conversation.updated_at)).limit(2000)
-    rows = db.scalars(stmt).unique().all()
+    stmt = stmt.order_by(desc(Conversation.updated_at))
+    rows = db.scalars(stmt.limit(10000)).unique().all()
     if brand:
         needle = brand.strip().lower()
         rows = [row for row in rows if str(row.ndr.payload.get("brand") or "").strip().lower() == needle]
@@ -1449,9 +1461,10 @@ def ops_export_csv(
     for row in rows:
         item = serialize_conversation(row)
         writer.writerow([
-            item["awb"], item["ndr_id"], item["brand"], item["reason_code"],
-            item["language"], item["state"], item["outcome"] or "",
-            item["phone_masked"], item["city"], item["cod_amount"] or "",
+            _csv_safe(item["awb"]), _csv_safe(item["ndr_id"]), _csv_safe(item["brand"]),
+            _csv_safe(item["reason_code"]), _csv_safe(item["language"]), _csv_safe(item["state"]),
+            _csv_safe(item["outcome"] or ""), _csv_safe(item["phone_masked"]),
+            _csv_safe(item["city"]), item["cod_amount"] or "",
             item["messages_count"], item["opted_out"], item["takeover"],
             item["created_at"], item["updated_at"],
         ])

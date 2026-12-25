@@ -22,12 +22,6 @@ services:
         sync: false
       - key: EVAL_ENABLED
         value: "true"
-      - key: LLM_ENABLED
-        value: "false"
-      - key: ANTHROPIC_API_KEY
-        sync: false
-      - key: LLM_MODEL
-        value: claude-haiku-4-5
       - key: FRONTEND_ORIGIN
         sync: false
 databases:

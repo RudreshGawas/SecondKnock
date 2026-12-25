@@ -137,6 +137,7 @@ function App() {
   const [brandFilter, setBrandFilter] = useState("");
   const [draft, setDraft] = useState("");
   const [error, setError] = useState("");
+  const [opsLoaded, setOpsLoaded] = useState(false);
   const [opsAuthRequired, setOpsAuthRequired] = useState(false);
   const [chatAuthRequired, setChatAuthRequired] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -168,6 +169,7 @@ function App() {
       ]);
       setConversations(rows);
       setMetrics(totals);
+      setOpsLoaded(true);
       setOpsAuthRequired(false);
       setError("");
       if (!selectedId && rows.length) setSelectedId(rows[0].id);
@@ -180,8 +182,10 @@ function App() {
       }
     } catch (e) {
       const msg = e instanceof Error ? e.message : "Could not load operations data";
-      setOpsAuthRequired(msg.toLowerCase().includes("password"));
-      setError(msg);
+      const needsAuth = msg.toLowerCase().includes("password");
+      setOpsAuthRequired(needsAuth);
+      setOpsLoaded(true);
+      setError(needsAuth ? "" : msg);
     }
   }, [brandFilter, filter, languageFilter, query, reasonFilter, selectedId]);
 
@@ -213,8 +217,9 @@ function App() {
       setError("");
     } catch (e) {
       const msg = e instanceof Error ? e.message : "Could not load analytics";
-      setOpsAuthRequired(msg.toLowerCase().includes("password"));
-      setError(msg);
+      const needsAuth = msg.toLowerCase().includes("password");
+      setOpsAuthRequired(needsAuth);
+      setError(needsAuth ? "" : msg);
     }
   }, []);
 
@@ -266,8 +271,9 @@ function App() {
       setError("");
     } catch (e) {
       const msg = e instanceof Error ? e.message : "Could not load chat";
-      setChatAuthRequired(msg.toLowerCase().includes("password"));
-      setError(msg);
+      const needsAuth = msg.toLowerCase().includes("password");
+      setChatAuthRequired(needsAuth);
+      setError(needsAuth ? "" : msg);
     }
   }, [selectedId]);
 
@@ -281,24 +287,24 @@ function App() {
   useEffect(() => {
     if (route === "ops") {
       void loadOps();
-      void loadBrandOptions();
+      if (sessionStorage.getItem("opsPassword")) void loadBrandOptions();
     } else if (route === "analytics") {
       void loadAnalytics();
     } else {
       void loadChat();
     }
     const timer = window.setInterval(() => {
-      if (route === "ops") {
+      if (route === "ops" && !opsAuthRequired) {
         void loadOps();
         void loadOpsDetail();
-      } else if (route === "analytics") {
+      } else if (route === "analytics" && !opsAuthRequired) {
         void loadAnalytics();
-      } else {
+      } else if (route === "chat" && !chatAuthRequired) {
         void loadChat();
       }
     }, 12000);
     return () => window.clearInterval(timer);
-  }, [route, loadOps, loadOpsDetail, loadAnalytics, loadBrandOptions, loadChat]);
+  }, [route, loadOps, loadOpsDetail, loadAnalytics, loadBrandOptions, loadChat, opsAuthRequired, chatAuthRequired]);
 
   useEffect(() => {
     if (route === "ops") void loadOpsDetail();
@@ -569,18 +575,18 @@ function App() {
         </button>
         <div className="topbar-center"><span className="live-dot" /> PILOT WORKSPACE <span className="topbar-divider">/</span> INDIA</div>
         <div className="topbar-actions">
-          <button className="icon-btn" title="Ops password" onClick={() => setPasswordOpen(true)}><ShieldCheck size={17} /></button>
-          <button className="profile-chip" onClick={() => setPasswordOpen(true)}><span className="avatar avatar-sm">RG</span><span>Ops team</span><ChevronDown size={14} /></button>
+          <button className="icon-btn" title="Ops password" aria-label="Ops password" onClick={() => setPasswordOpen(true)}><ShieldCheck size={17} /></button>
+          <button className="profile-chip" onClick={() => setPasswordOpen(true)}><span className="avatar avatar-sm">{opsAuthRequired || chatAuthRequired ? "?" : "RG"}</span><span>{opsAuthRequired || chatAuthRequired ? "Sign in" : "Ops team"}</span><ChevronDown size={14} /></button>
         </div>
       </header>
 
       <div className="workspace">
         <aside className="sidebar">
           <div className="sidebar-label">WORKSPACE</div>
-          <button className={`nav-item ${route === "ops" ? "active" : ""}`} onClick={() => setRoute("ops")}><Activity size={17} /> Operations <span className="nav-count">{metrics?.active ?? "—"}</span></button>
-          <button className={`nav-item ${route === "analytics" ? "active" : ""}`} onClick={() => setRoute("analytics")}><BarChart3 size={17} /> Analytics</button>
-          <button className={`nav-item ${route === "chat" ? "active" : ""}`} onClick={() => setRoute("chat")}><MessageCircle size={17} /> Customer chat</button>
-          <button className="nav-item" onClick={openBrandsModal}><SlidersHorizontal size={17} /> Brand rules</button>
+          <button className={`nav-item ${route === "ops" ? "active" : ""}`} onClick={() => setRoute("ops")} aria-label="Operations" title="Operations"><Activity size={17} /> Operations {!opsAuthRequired && metrics ? <span className="nav-count">{metrics.active}</span> : null}</button>
+          <button className={`nav-item ${route === "analytics" ? "active" : ""}`} onClick={() => setRoute("analytics")} aria-label="Analytics" title="Analytics"><BarChart3 size={17} /> Analytics</button>
+          <button className={`nav-item ${route === "chat" ? "active" : ""}`} onClick={() => setRoute("chat")} aria-label="Customer chat" title="Customer chat"><MessageCircle size={17} /> Customer chat</button>
+          <button className="nav-item" onClick={openBrandsModal} aria-label="Brand rules" title="Brand rules"><SlidersHorizontal size={17} /> Brand rules</button>
           <div className="sidebar-label sidebar-section">MONITORING</div>
           <div className="status-card"><span className="status-icon"><Truck size={15} /></span><span><b>TMS connection</b><small><i className={`live-dot ${tmsMode === "unavailable" ? "offline" : ""}`} /> {humanize(tmsMode)} mode</small></span><ArrowUpRight size={14} /></div>
           <div className="sidebar-bottom">
@@ -595,9 +601,9 @@ function App() {
               <div className="page-heading">
                 <div><div className="eyebrow">OVERVIEW <span>/</span> NDR MANAGEMENT</div><h1>Operations desk</h1><p>Monitor failed deliveries, rescue shipments, and step in when needed.</p></div>
                 <div className="header-actions">
-                  <button className="button button-outline" onClick={() => void runRemindersNow()} disabled={remindersRunning}><BellRing size={14} />{remindersRunning ? "Checking…" : "Run reminders"}</button>
-                  <button className="button button-outline" onClick={() => void exportCsv()}><Download size={14} />Export CSV</button>
-                  <button className="button button-outline" onClick={() => void pollNow()} disabled={polling}><ArrowDown size={15} />{polling ? "Syncing…" : "Sync TMS"}</button>
+                  <button className="button button-outline" onClick={() => void runRemindersNow()} disabled={remindersRunning || opsAuthRequired}><BellRing size={14} />{remindersRunning ? "Checking…" : "Run reminders"}</button>
+                  <button className="button button-outline" onClick={() => void exportCsv()} disabled={opsAuthRequired}><Download size={14} />Export CSV</button>
+                  <button className="button button-outline" onClick={() => void pollNow()} disabled={polling || opsAuthRequired}><ArrowDown size={15} />{polling ? "Syncing…" : "Sync TMS"}</button>
                 </div>
               </div>
               <div className="metric-grid">
@@ -634,9 +640,10 @@ function App() {
                     </select>
                   </div>
                   <div className="conversation-list">
-                    {opsAuthRequired && <div className="empty-list"><ShieldCheck size={18} /><span>Enter the ops password to load conversations.</span><button className="button button-dark" onClick={() => setPasswordOpen(true)}>Enter Ops password</button></div>}
+                    {opsAuthRequired && <div className="empty-list"><ShieldCheck size={18} /><span>Sign in with the ops password to load conversations.</span><button className="button button-dark" onClick={() => setPasswordOpen(true)}>Enter Ops password</button></div>}
+                    {!opsAuthRequired && !opsLoaded && <div className="empty-list"><Clock3 size={18} /><span>Loading conversations…</span></div>}
                     {conversations.map((item) => <ConversationRow key={item.id} item={item} active={selectedId === item.id} onClick={() => void selectConversation(item.id)} />)}
-                    {!opsAuthRequired && !conversations.length && <div className="empty-list"><Search size={20} /><span>No conversations match these filters.</span></div>}
+                    {!opsAuthRequired && opsLoaded && !conversations.length && <div className="empty-list"><Search size={20} /><span>No conversations match these filters.</span></div>}
                   </div>
                   <div className="queue-footer">Showing latest {conversations.length} conversations <button onClick={() => void loadOps()}>Refresh</button></div>
                 </div>
@@ -719,8 +726,8 @@ function App() {
               <div className="page-heading">
                 <div><div className="eyebrow">ANALYTICS <span>/</span> ZERO-PII INSIGHTS</div><h1>Performance &amp; ROI</h1><p>Aggregated rescue funnel, RTO freight savings, SLA aging, and TMS reliability. No chat PII leaves your server.</p></div>
                 <div className="header-actions">
-                  <button className="button button-outline" onClick={() => void exportCsv()}><Download size={14} />Export CSV</button>
-                  <button className="button button-dark" onClick={() => void generateBrief()} disabled={briefLoading}><Sparkles size={14} />{briefLoading ? "Generating…" : "Generate executive brief"}</button>
+                  <button className="button button-outline" onClick={() => void exportCsv()} disabled={opsAuthRequired}><Download size={14} />Export CSV</button>
+                  <button className="button button-dark" onClick={() => void generateBrief()} disabled={briefLoading || opsAuthRequired}><Sparkles size={14} />{briefLoading ? "Generating…" : "Generate executive brief"}</button>
                 </div>
               </div>
               {opsAuthRequired && <div className="empty-list card-panel"><ShieldCheck size={20} /><span>Enter the ops password to view analytics.</span><button className="button button-dark" onClick={() => setPasswordOpen(true)}>Enter Ops password</button></div>}
@@ -791,9 +798,9 @@ function App() {
             <section className="chat-page">
               <div className="page-heading"><div><div className="eyebrow">PILOT PREVIEW <span>/</span> CUSTOMER CHAT</div><h1>Chat simulator</h1><p>Try the customer flow using a pilot NDR. No real messages are sent.</p></div><button className="button button-outline" onClick={() => setRoute("ops")}><ArrowLeft size={15} /> Back to operations</button></div>
               <div className="chat-simulator">
-                <div className="simulator-rail">
+                <div className={`simulator-rail ${chatAuthRequired || !selected ? "mobile-visible" : ""}`}>
                   <div className="simulator-title"><h2>Choose an NDR</h2><span className="count-pill">{conversations.length}</span></div>
-                  {chatAuthRequired && <div className="empty-list"><ShieldCheck size={18} /><span>Enter the ops password to list pilot chats.</span><button className="button button-dark" onClick={() => setPasswordOpen(true)}>Enter Ops password</button></div>}
+                  {chatAuthRequired && <div className="empty-list"><ShieldCheck size={18} /><span>Sign in with the ops password to list pilot chats.</span><button className="button button-dark" onClick={() => setPasswordOpen(true)}>Enter Ops password</button></div>}
                   {conversations.slice(0, 100).map((item) => <ConversationRow key={item.id} item={item} active={selectedId === item.id} onClick={() => void selectConversation(item.id)} />)}
                 </div>
                 <div className="simulator-body">
@@ -834,7 +841,7 @@ function App() {
         <button type="button" className="modal-close" onClick={() => setBrandsOpen(false)}><X size={17} /></button>
         <div className="modal-icon"><SlidersHorizontal size={20} /></div>
         <h2>Brand rules</h2>
-        <p>Configure tone, allowed actions, and supported languages per D2C brand. Opt-out is always allowed.</p>
+        <p>Allowed actions are enforced immediately at runtime (opt-out is always allowed). Tone and languages are saved for Phase 2 copy customization.</p>
         <form className="brand-form" onSubmit={(e) => void saveBrandConfig(e)}>
           <div className="brand-field">
             <label htmlFor="brand-name-input">Brand name</label>

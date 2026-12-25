@@ -65,7 +65,8 @@ PROMISE_OUTPUT_RE = re.compile(
 STOP_RE = re.compile(
     r"^\s*(?:stop|unsubscribe|opt\s*out|stop\s+all(?:\s+messages)?|"
     r"(?:stop\s+(?:messaging|texting|calling|contacting)(?:\s+me)?|"
-    r"don'?t\s+(?:message|text|call|contact)\s+me|do\s+not\s+(?:message|text|call|contact)\s+me)|"
+    r"don'?t\s+(?:message|text|call|contact)\s+me|do\s+not\s+(?:message|text|call|contact)\s+me)"
+    r"(?:\s+(?:again|anymore|ever|now))?|"
     r"stop\s+(?:bhejna\s+)?band\s+karo|(?:message|text|call)\s+mat\s+karo|"
     r"bhejna\s+band\s+karo|बंद\s+करो|मैसेज\s+मत\s+भेजो|संदेश\s+बंद\s+करो|"
     r"நிறுத்து|மெசேஜ்\s+வேண்டாம்|தொடர்பு\s+கொள்ளாதீர்கள்)\s*[.!।]?\s*$",
@@ -199,10 +200,16 @@ def detect_language(text: str) -> str:
     if re.search(r"[\u0900-\u097F]", text or ""):
         return "hi"
     if re.search(
+        r"\b(naan|pannuren|pannala|naalai|kaalai|maalai|saayangaalam|madhiyam|"
+        r"anuppunga|pakkathil|thiruppi|kudunga|vandhu|sollunga|vendaam)\b",
+        (text or "").lower(),
+    ):
+        return "ta"
+    if re.search(
         r"\b(haan|han|nahi|nahin|sahi|theek|parso|kal|aaj|bhej|aap|chahiye|"
         r"toh|lunga|karo|pehle|wapas|galat|ghar|paas|pata|kaun|batao|accha|"
         r"bekaar|bekar|pagal|dimaag|khao|kya|hai|mein|abhi|phir|aapse|bhaiya|"
-        r"subah|dopahar|shaam|nahi|karta|bhejo|mat|band|mera|mere|meri)\b",
+        r"subah|dopahar|shaam|karta|bhejo|mat|band|mera|mere|meri|galti)\b",
         (text or "").lower(),
     ):
         return "hinglish"
@@ -237,7 +244,9 @@ MONTHS = {
     "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
 }
 OUT_OF_WINDOW_RE = re.compile(
-    r"\b(?:next\s+(?:week|month)|after\s+a\s+week|agle\s+haft[ea]|agla\s+hafta)\b|"
+    r"\b(?:next\s+(?:week|month)|after\s+a\s+week|agle\s+haft[ea]|agla\s+hafta|"
+    r"month\s+end|end\s+of\s+(?:the\s+)?month|salary\s+(?:day|\d{1,2}(?:st|nd|rd|th)?)|"
+    r"1st\s+ko|\d{1,2}(?:st|nd|rd|th)\s+ko)\b|"
     r"अगले\s+हफ़्ते|अगले\s+हफ्ते|அடுத்த\s+வாரம்",
     re.IGNORECASE,
 )
@@ -317,10 +326,10 @@ def mentions_out_of_window_date(text: str) -> bool:
 def parse_date_offset(text: str) -> int | None:
     low = strip_negated_schedule(text).lower()
     patterns = [
-        (2, r"\b(day after tomorrow|parso)\b|परसों|நாளை\s*மறுநாள்"),
+        (2, r"\b(day after tomorrow|parso|naalai\s*marunaal)\b|परसों|நாளை\s*மறுநாள்"),
         (3, r"\b(in three days|after three days|3 days later|teen din baad)\b|तीन दिन बाद"),
-        (1, r"\b(tomorrow|kal)\b|कल|நாளை"),
-        (0, r"\b(today|aaj)\b|आज|இன்று"),
+        (1, r"\b(tomorrow|kal|naalai)\b|कल|நாளை"),
+        (0, r"\b(today|aaj|indru|inniku)\b|आज|இன்று"),
     ]
     for offset, pattern in patterns:
         if re.search(pattern, low):
@@ -385,11 +394,11 @@ def parse_slot(text: str) -> str | None:
         if 12 <= hour < 17:
             return "afternoon"
         return "evening"
-    if re.search(r"\b(morning|subah)\b|सुबह|காலை", low):
+    if re.search(r"\b(morning|subah|kaalai)\b|सुबह|காலை", low):
         return "morning"
-    if re.search(r"\b(afternoon|dopahar)\b|दोपहर|பிற்பகல்|மதியம்|நண்பகல்", low):
+    if re.search(r"\b(afternoon|dopahar|madhiyam|pirpagal)\b|दोपहर|பிற்பகல்|மதியம்|நண்பகல்", low):
         return "afternoon"
-    if re.search(r"\b(evening|shaam|night)\b|शाम|रात|மாலை|இரவு", low):
+    if re.search(r"\b(evening|shaam|night|maalai|saayangaalam)\b|शाम|रात|மாலை|இரவு", low):
         return "evening"
     return None
 
@@ -440,11 +449,21 @@ def parse_address(text: str) -> dict | None:
         landmark = landmark_match.group(1).strip(" ,.")
         cleaned = cleaned[:landmark_match.start()].strip(" ,.")
     else:
-        nearby_suffix = re.search(r"(?i)\s+(?:ke paas|ke pass|के पास|पास|அருகில்)\s*$", cleaned)
+        nearby_suffix = re.search(r"(?i)\s+(?:ke paas|ke pass|pakkathil|arugil|edhiril|के पास|पास|அருகில்)\s*$", cleaned)
         if nearby_suffix:
-            location = cleaned[:nearby_suffix.start()].rsplit(",", 1)
-            landmark = location[-1].strip(" ,.")
-            cleaned = location[0].strip(" ,.") if len(location) == 2 else ""
+            before = cleaned[:nearby_suffix.start()].strip(" ,.")
+            if "," in before:
+                location = before.rsplit(",", 1)
+                landmark = location[-1].strip(" ,.")
+                cleaned = location[0].strip(" ,.")
+            else:
+                words = before.split()
+                if len(words) >= 3:
+                    landmark = " ".join(words[-1:])
+                    cleaned = " ".join(words[:-1]).strip(" ,.")
+                else:
+                    landmark = before
+                    cleaned = ""
     cleaned = re.sub(r"(?i)^(?:it\s+is|full\s+address)\s*[:.,-]?\s*", "", cleaned).strip(" ,.-")
     missing_fields = []
     if len(cleaned) < 4 or not re.search(r"\d", cleaned):
@@ -503,17 +522,21 @@ def create_pending_action(reason: str, text: str, shipment: dict, city: str) -> 
             return reattempt_action()
         return None
     if reason == "COD_NOT_READY":
-        if any(phrase in low for phrase in ("online", "prepaid", "pay online", "digital", "upi",
-                                             "gpay", "google pay", "paytm", "phonepe", "card se",
-                                             "link bhejo", "link bhej", "online link", "online pay",
-                                             "salary kal", "cash nahi", "paise nahi",
-                                             "ऑनलाइन", "लिंक भेज", "आनलाइन", "ஆன்லைனில்",
-                                             "ஆன்லைன்", "இணையம்", "லிங்க்")):
+        explicit_prepaid = any(phrase in low for phrase in (
+            "online", "prepaid", "pay online", "digital", "upi",
+            "gpay", "google pay", "paytm", "phonepe", "card se",
+            "link bhejo", "link bhej", "online link", "online pay",
+            "ऑनलाइन", "लिंक भेज", "आनलाइन", "ஆன்லைனில்",
+            "ஆன்லைன்", "இணையம்", "லிங்க்",
+        ))
+        if explicit_prepaid:
             return {"action": "prepaid"}
         offset = parse_date_offset(text)
         slot = parse_slot(text)
         if offset is not None or slot:
             return reattempt_action()
+        if any(phrase in low for phrase in ("salary kal", "cash nahi", "paise nahi")):
+            return {"action": "prepaid"}
         return None
     offset = parse_date_offset(text)
     slot = parse_slot(text)

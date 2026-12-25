@@ -29,7 +29,7 @@ The built-in `/chat` page provides the WhatsApp-style web chat required for the 
 | STOP mistaken for abuse | Match explicit opt-out phrases before other intent handling; do not treat “stop wasting my time” as opt-out |
 | TMS outage or rate limiting | Poll in pages; cap calls at 28/minute/key; honor `Retry-After`; retry timeouts and 5xx only |
 | Language or extraction uncertainty | Approved templates, ask again rather than infer, and support human takeover |
-| Customer PII exposure | No model calls in default mode; optional model mode discloses external processing and masks known PII; masking can miss details; no raw message logging; mask phone in ops UI; keep secrets in environment configuration |
+| Customer PII exposure | Zero LLM calls in live chat path; optional executive brief sends aggregate stats only (`pii_sent: false`); no raw message logging; mask phone in ops UI and CSV exports; neutralize CSV formulas; keep secrets in environment configuration |
 | Delayed first contact | Poll automatically every minute and create the customer conversation immediately on ingest |
 
 ## Pilot rollout & week-1 metrics
