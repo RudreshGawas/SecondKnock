@@ -110,7 +110,9 @@ def understand(
     output: dict[str, Any] = {"intent": intent}
     reply = result.get("reply")
     if intent in {"question", "other"} and isinstance(reply, str) and reply.strip():
-        output["reply"] = agent.mask_pii(reply.strip()[:500], known_pii)
+        safe_reply = agent.mask_pii(reply.strip()[:500], known_pii)
+        if not agent.contains_forbidden_promise(safe_reply):
+            output["reply"] = safe_reply
     offset = result.get("day_offset")
     if isinstance(offset, int) and not isinstance(offset, bool) and 0 <= offset <= 3:
         output["day_offset"] = offset

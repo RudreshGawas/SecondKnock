@@ -1,24 +1,32 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   Activity, ArrowDown, ArrowLeft, ArrowUpRight, Bot, Check, ChevronDown, CircleHelp,
-  Clock3, Headset, MessageCircle, MoreHorizontal, PackageCheck, Search,
-  Send, ShieldCheck, Siren, Truck, UserRound, X,
+  Clock3, Headset, MessageCircle, PackageCheck, PhoneCall, Search,
+  Send, ShieldCheck, Siren, SlidersHorizontal, Trash2, Truck, UserRound, X,
 } from "lucide-react";
 
 const API = import.meta.env.VITE_API_BASE_URL || "";
 type Message = { id: number; sender: string; text: string; created_at: string };
 type TimelineEntry = { event_type: string; payload: Record<string, unknown>; created_at: string };
+type BrandConfig = { brand: string; tone: string; allowed_actions: string[]; languages: string[] };
 type Conversation = {
   id: string; ndr_id: string; awb: string; brand: string; reason_code: string;
-  state: string; language: string; outcome?: string | null; pending_action?: Record<string, unknown> | null; opted_out: boolean;
-  takeover: boolean; customer_name: string; phone_masked: string; city: string;
+  state: string; language: string; outcome?: string | null; pending_action?: Record<string, unknown> | null;
+  opted_out: boolean; takeover: boolean; reminder_sent?: boolean; customer_name: string;
+  phone_masked: string; city: string; cod_amount?: number | null;
   created_at: string; updated_at: string; messages_count: number; last_message?: string;
   messages?: Message[]; chat_token?: string;
 };
 type Metrics = {
-  total: number; resolved: number; rescued: number; active: number; opt_outs: number;
-  confirmed_writes: number; rescue_rate: number; cost_per_rescue_inr: number | null;
+  total: number; contacted: number; contacted_rate: number; resolved: number; rescued: number;
+  rto_confirmed: number; active: number; handed_to_ops: number; human_takeover: number;
+  closed_refused: number; opt_outs: number; confirmed_writes: number; rescue_rate: number;
+  median_time_to_resolve_minutes: number | null; avg_time_to_resolve_minutes: number | null;
+  estimated_cost_inr: number | null; cost_per_rescue_inr: number | null;
 };
+
+const ALL_ACTIONS = ["reattempt", "address_update", "prepaid", "rto"] as const;
+const ALL_LANGUAGES = ["en", "hinglish", "hi", "ta"] as const;
 
 const reasonLabels: Record<string, string> = {
   CUSTOMER_NOT_REACHABLE: "Not reachable",
@@ -38,7 +46,8 @@ const sharedChatToken = sharedTokenParams.get("token") || "";
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
   if (init?.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
-  if (url.startsWith("/api/ops")) {
+  const path = url.split("?")[0];
+  if (path.startsWith("/api/ops") || path === "/api/chat/conversations" || path.startsWith("/api/brands")) {
     const password = sessionStorage.getItem("opsPassword");
     if (password) headers.set("X-Ops-Password", password);
   }
@@ -63,31 +72,53 @@ function App() {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("active");
   const [reasonFilter, setReasonFilter] = useState("");
+  const [languageFilter, setLanguageFilter] = useState("");
+  const [brandFilter, setBrandFilter] = useState("");
   const [draft, setDraft] = useState("");
   const [error, setError] = useState("");
+  const [chatAuthRequired, setChatAuthRequired] = useState(false);
   const [loading, setLoading] = useState(false);
   const [polling, setPolling] = useState(false);
+  const [voiceCalling, setVoiceCalling] = useState(false);
   const [passwordOpen, setPasswordOpen] = useState(false);
   const [passwordDraft, setPasswordDraft] = useState(sessionStorage.getItem("opsPassword") || "");
+  const [brandsOpen, setBrandsOpen] = useState(false);
+  const [brands, setBrands] = useState<BrandConfig[]>([]);
+  const [brandFormName, setBrandFormName] = useState("");
+  const [brandFormTone, setBrandFormTone] = useState("friendly and concise");
+  const [brandFormActions, setBrandFormActions] = useState<string[]>([...ALL_ACTIONS]);
+  const [brandFormLangs, setBrandFormLangs] = useState<string[]>([...ALL_LANGUAGES]);
+  const [helpOpen, setHelpOpen] = useState(false);
   const [sendingText, setSendingText] = useState("");
   const [linkCopied, setLinkCopied] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
 
   const loadOps = useCallback(async () => {
     try {
+      const params = new URLSearchParams({ status: filter, limit: "100" });
+      if (reasonFilter) params.set("reason", reasonFilter);
+      if (languageFilter) params.set("language", languageFilter);
+      if (brandFilter.trim()) params.set("brand", brandFilter.trim());
+      if (query.trim()) params.set("query", query.trim());
       const [rows, totals] = await Promise.all([
-        request<Conversation[]>(`/api/ops/conversations?status=${filter}&reason=${reasonFilter}&query=${encodeURIComponent(query)}&limit=100`),
+        request<Conversation[]>(`/api/ops/conversations?${params.toString()}`),
         request<Metrics>("/api/ops/metrics"),
       ]);
       setConversations(rows);
       setMetrics(totals);
       setError("");
       if (!selectedId && rows.length) setSelectedId(rows[0].id);
-      if (selectedId && rows.every((row) => row.id !== selectedId) && rows.length) setSelectedId(rows[0].id);
+      if (selectedId && rows.every((row) => row.id !== selectedId)) {
+        setSelectedId(rows[0]?.id || "");
+        if (!rows.length) {
+          setSelected(null);
+          setTimeline([]);
+        }
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not load operations data");
     }
-  }, [filter, query, reasonFilter, selectedId]);
+  }, [brandFilter, filter, languageFilter, query, reasonFilter, selectedId]);
 
   const loadOpsDetail = useCallback(async () => {
     if (!selectedId) return;
@@ -103,6 +134,14 @@ function App() {
     }
   }, [selectedId]);
 
+  const loadBrands = useCallback(async () => {
+    try {
+      setBrands(await request<BrandConfig[]>("/api/brands"));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not load brand rules");
+    }
+  }, []);
+
   const loadChat = useCallback(async () => {
     try {
       if (sharedConversationId && sharedChatToken) {
@@ -113,10 +152,12 @@ function App() {
         setConversations([detail]);
         setSelectedId(sharedConversationId);
         setSelected({ ...detail, chat_token: sharedChatToken });
+        setChatAuthRequired(false);
         setError("");
         return;
       }
       const rows = await request<Conversation[]>("/api/chat/conversations?limit=80");
+      setChatAuthRequired(false);
       setConversations(rows);
       const activeId = rows.some((row) => row.id === selectedId) ? selectedId : rows[0]?.id || "";
       if (activeId !== selectedId) setSelectedId(activeId);
@@ -131,7 +172,9 @@ function App() {
       }
       setError("");
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not load chat");
+      const msg = e instanceof Error ? e.message : "Could not load chat";
+      setChatAuthRequired(msg.toLowerCase().includes("password"));
+      setError(msg);
     }
   }, [selectedId]);
 
@@ -219,12 +262,16 @@ function App() {
     } finally {
       setLoading(false);
       setSendingText("");
-      if (route === "ops") void loadOps();
+      if (route === "ops") {
+        void loadOps();
+        void loadOpsDetail();
+      }
     }
   }
 
   async function selectConversation(id: string) {
     setSelectedId(id);
+    if (route === "ops") setTimeline([]);
     try {
       const detail = await request<Conversation>(
         route === "chat" ? `/api/chat/conversations/${id}/messages` : `/api/ops/conversations/${id}`,
@@ -251,6 +298,7 @@ function App() {
       const updated = await request<Conversation>(`/api/ops/conversations/${selected.id}/${action}`, { method: "POST" });
       setSelected(updated);
       void loadOps();
+      void loadOpsDetail();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not update takeover status");
     }
@@ -262,8 +310,25 @@ function App() {
       const updated = await request<Conversation>(`/api/ops/conversations/${selected.id}/retry-write`, { method: "POST" });
       setSelected(updated);
       void loadOps();
+      void loadOpsDetail();
     } catch (e) {
       setError(e instanceof Error ? e.message : "TMS write retry failed");
+    }
+  }
+
+  async function requestVoiceCall() {
+    if (!selected) return;
+    setVoiceCalling(true);
+    try {
+      const result = await request<{ queued: boolean; mode: string; awb: string }>(
+        `/api/ops/conversations/${selected.id}/voice-call`, { method: "POST" },
+      );
+      setError(`Voice call ${result.mode === "dispatched" ? "dispatched" : "queued (simulated)"} for ${result.awb}.`);
+      void loadOpsDetail();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Voice call escalation failed");
+    } finally {
+      setVoiceCalling(false);
     }
   }
 
@@ -294,11 +359,50 @@ function App() {
     }
   }
 
+  async function saveBrandConfig(event: FormEvent) {
+    event.preventDefault();
+    const name = brandFormName.trim();
+    if (!name) return;
+    try {
+      await request<BrandConfig>(`/api/brands/${encodeURIComponent(name)}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          tone: brandFormTone,
+          allowed_actions: brandFormActions,
+          languages: brandFormLangs,
+        }),
+      });
+      setBrandFormName("");
+      await loadBrands();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not save brand rule");
+    }
+  }
+
+  async function deleteBrandConfig(name: string) {
+    try {
+      await request(`/api/brands/${encodeURIComponent(name)}`, { method: "DELETE" });
+      await loadBrands();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not delete brand rule");
+    }
+  }
+
+  function toggleListValue(list: string[], value: string, setter: (next: string[]) => void) {
+    setter(list.includes(value) ? list.filter((item) => item !== value) : [...list, value]);
+  }
+
   function savePassword(event: FormEvent) {
     event.preventDefault();
     sessionStorage.setItem("opsPassword", passwordDraft);
     setPasswordOpen(false);
-    void loadOps();
+    if (route === "ops") void loadOps();
+    else void loadChat();
+  }
+
+  function openBrandsModal() {
+    setBrandsOpen(true);
+    void loadBrands();
   }
 
   return (
@@ -320,6 +424,7 @@ function App() {
           <div className="sidebar-label">WORKSPACE</div>
           <button className={`nav-item ${route === "ops" ? "active" : ""}`} onClick={() => setRoute("ops")}><Activity size={17} /> Operations <span className="nav-count">{metrics?.active ?? "—"}</span></button>
           <button className={`nav-item ${route === "chat" ? "active" : ""}`} onClick={() => setRoute("chat")}><MessageCircle size={17} /> Customer chat</button>
+          <button className="nav-item" onClick={openBrandsModal}><SlidersHorizontal size={17} /> Brand rules</button>
           <div className="sidebar-label sidebar-section">MONITORING</div>
           <div className="status-card"><span className="status-icon"><Truck size={15} /></span><span><b>TMS connection</b><small><i className={`live-dot ${tmsMode === "unavailable" ? "offline" : ""}`} /> {humanize(tmsMode)} mode</small></span><ArrowUpRight size={14} /></div>
           <div className="sidebar-bottom">
@@ -336,21 +441,35 @@ function App() {
                 <button className="button button-outline" onClick={() => void pollNow()} disabled={polling}><ArrowDown size={15} />{polling ? "Syncing…" : "Sync TMS"}</button>
               </div>
               <div className="metric-grid">
-                <Metric icon={<Activity size={17} />} label="Open conversations" value={metrics?.active ?? "—"} hint="Needs attention" tone="blue" />
-                <Metric icon={<PackageCheck size={17} />} label="Shipments rescued" value={metrics?.rescued ?? "—"} hint={`${metrics?.rescue_rate ?? 0}% of all NDRs`} tone="green" />
-                <Metric icon={<Clock3 size={17} />} label="Confirmed TMS writes" value={metrics?.confirmed_writes ?? "—"} hint="Idempotent write-back" tone="amber" />
-                <Metric icon={<ShieldCheck size={17} />} label="Cost per rescue" value={metrics?.cost_per_rescue_inr == null ? "—" : `₹${metrics.cost_per_rescue_inr.toFixed(2)}`} hint="Not measured in local mode" tone="violet" />
+                <Metric icon={<Activity size={17} />} label="Contacted" value={metrics?.contacted ?? "—"} hint={`${metrics?.contacted_rate ?? 0}% of ${metrics?.total ?? 0} NDRs · ${metrics?.active ?? 0} open`} tone="blue" />
+                <Metric icon={<PackageCheck size={17} />} label="Shipments rescued" value={metrics?.rescued ?? "—"} hint={`${metrics?.rescue_rate ?? 0}% rescue · ${metrics?.rto_confirmed ?? 0} RTO`} tone="green" />
+                <Metric icon={<Clock3 size={17} />} label="Median resolve" value={metrics?.median_time_to_resolve_minutes == null ? "—" : `${metrics.median_time_to_resolve_minutes}m`} hint={`${metrics?.confirmed_writes ?? 0} confirmed writes · ${metrics?.handed_to_ops ?? 0} escalated`} tone="amber" />
+                <Metric icon={<ShieldCheck size={17} />} label="Est. cost / rescue" value={metrics?.cost_per_rescue_inr == null ? "—" : `₹${metrics.cost_per_rescue_inr.toFixed(2)}`} hint={`Estimated · ${metrics?.opt_outs ?? 0} opt-outs`} tone="violet" />
               </div>
               <div className="workboard">
                 <div className="queue-panel">
                   <div className="queue-heading"><div><h2>Conversations <span className="count-pill">{conversations.length}</span></h2><p>Review and assist customer cases</p></div></div>
-                  <div className="queue-tools">
+                  <div className="queue-tools queue-tools-extended">
                     <label className="searchbox"><Search size={15} /><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search AWB or NDR" /></label>
+                    <label className="searchbox"><input value={brandFilter} onChange={(e) => setBrandFilter(e.target.value)} placeholder="Filter brand" /></label>
                     <select value={filter} onChange={(e) => setFilter(e.target.value)} aria-label="Conversation status">
-                      <option value="active">All active</option><option value="resolved">Resolved</option><option value="human">Human takeover</option><option value="opted_out">Opted out</option>
+                      <option value="all">All statuses</option>
+                      <option value="active">All active</option>
+                      <option value="handed_to_ops">Handed to ops</option>
+                      <option value="human">Human takeover</option>
+                      <option value="resolved">Resolved</option>
+                      <option value="closed_refused">Closed (refused)</option>
+                      <option value="opted_out">Opted out</option>
                     </select>
                     <select value={reasonFilter} onChange={(e) => setReasonFilter(e.target.value)} aria-label="NDR reason">
                       <option value="">All reasons</option>{Object.entries(reasonLabels).map(([code, label]) => <option value={code} key={code}>{label}</option>)}
+                    </select>
+                    <select value={languageFilter} onChange={(e) => setLanguageFilter(e.target.value)} aria-label="Language">
+                      <option value="">All languages</option>
+                      <option value="en">English</option>
+                      <option value="hinglish">Hinglish</option>
+                      <option value="hi">Hindi</option>
+                      <option value="ta">Tamil</option>
                     </select>
                   </div>
                   <div className="conversation-list">
@@ -364,25 +483,26 @@ function App() {
                     <>
                       <div className="detail-header">
                         <div className="customer-heading"><span className="avatar">{initials(selected.customer_name)}</span><div><h2>{selected.customer_name}</h2><p>{selected.phone_masked} <span>·</span> {selected.city}</p></div></div>
-                        <div className="header-actions"><StatePill state={selected.state} /><button className="icon-btn" title="More actions"><MoreHorizontal size={19} /></button></div>
+                        <div className="header-actions"><StatePill state={selected.state} /><button className="icon-btn" title="View timeline" onClick={() => setDetailView(detailView === "chat" ? "timeline" : "chat")}><Clock3 size={17} /></button></div>
                       </div>
                       <div className="shipment-strip">
                         <div><span className="strip-label">SHIPMENT</span><strong>{selected.awb}</strong></div><div><span className="strip-label">BRAND</span><strong>{selected.brand}</strong></div><div><span className="strip-label">NDR REASON</span><strong>{reasonLabels[selected.reason_code] || humanize(selected.reason_code)}</strong></div><div><span className="strip-label">LANGUAGE</span><strong>{selected.language.toUpperCase()}</strong></div>
                       </div>
                       <div className="detail-tabs">
                         <button className={detailView === "chat" ? "selected" : ""} onClick={() => setDetailView("chat")}><MessageCircle size={13} /> Conversation</button>
-                        <button className={detailView === "timeline" ? "selected" : ""} onClick={() => setDetailView("timeline")}><Clock3 size={13} /> Shipment timeline</button>
+                        <button className={detailView === "timeline" ? "selected" : ""} onClick={() => setDetailView("timeline")}><Clock3 size={13} /> Shipment timeline ({timeline.length})</button>
                       </div>
-                      {detailView === "chat" ?                       <div className="chat-log">
+                      {detailView === "chat" ? <div className="chat-log">
                         {selected.messages?.map((message) => <ChatBubble key={message.id} message={message} />)}
                         {!selected.messages?.length && <div className="empty-list"><MessageCircle size={20} />No messages yet.</div>}
                         <div ref={endRef} />
                       </div> : <div className="timeline-log">
                         {timeline.map((event, index) => {
-                          const payloadText = event.payload.payload == null ? "" : String(JSON.stringify(event.payload.payload));
+                          const detailObj = event.payload || {};
+                          const summaryText = Object.keys(detailObj).length ? JSON.stringify(detailObj) : "";
                           return <div className="timeline-item" key={`${event.event_type}-${event.created_at}-${index}`}>
                           <span className="timeline-marker"><span /></span><div><strong>{humanize(event.event_type)}</strong><time>{new Date(event.created_at).toLocaleString("en-IN")}</time>
-                          {payloadText && <small>{payloadText}</small>}
+                          {summaryText && <small>{summaryText}</small>}
                           </div>
                         </div>;
                         })}
@@ -393,11 +513,14 @@ function App() {
                         <div className="operator-actions">
                           <button className={`button ${selected.takeover ? "button-outline" : "button-dark"}`} onClick={() => void changeTakeover()}><Headset size={15} />{selected.takeover ? "Release to agent" : "Take over"}</button>
                           <button className="button button-outline" onClick={() => void copyChatLink()}><MessageCircle size={14} />{linkCopied ? "Link copied" : "Copy chat link"}</button>
+                          {!selected.opted_out && !["resolved", "closed_refused"].includes(selected.state) && (
+                            <button className="button button-outline" onClick={() => void requestVoiceCall()} disabled={voiceCalling}><PhoneCall size={14} />{voiceCalling ? "Calling…" : "Voice call"}</button>
+                          )}
                           {selected.state === "handed_to_ops" && selected.pending_action && <button className="button button-warning" onClick={() => void retryPendingWrite()}><Activity size={14} />Retry TMS write</button>}
                         </div>
                       </div>
                       {["resolved", "closed_refused", "opted_out", "human", "handed_to_ops"].includes(selected.state) &&
-                        <div className="chat-status-banner">{selected.state === "resolved" ? "This delivery conversation is complete." : selected.state === "opted_out" ? "This customer has opted out of further messages." : selected.state === "closed_refused" ? "This conversation is closed." : "An operations team member is handling this conversation."}</div>}
+                        <div className="chat-status-banner">{selected.state === "resolved" ? `This delivery conversation is complete${selected.outcome ? ` (${humanize(selected.outcome)})` : ""}.` : selected.state === "opted_out" ? "This customer has opted out of further messages." : selected.state === "closed_refused" ? "This conversation is closed." : "An operations team member is handling this conversation."}</div>}
                       <form className="message-compose" onSubmit={(e) => void sendMessage(e)}>
                         <input value={draft} onChange={(e) => setDraft(e.target.value)} placeholder={selected.takeover ? "Reply as an operator…" : "Take over to send a message"} disabled={!selected.takeover || loading || selected.opted_out || ["resolved", "closed_refused", "handed_to_ops"].includes(selected.state)} />
                         <button className="send-btn" type="submit" disabled={!selected.takeover || !draft.trim() || loading || selected.opted_out || ["resolved", "closed_refused", "handed_to_ops"].includes(selected.state)}><Send size={16} /></button>
@@ -406,7 +529,7 @@ function App() {
                   ) : <div className="empty-detail"><div className="empty-icon"><MessageCircle size={22} /></div><h3>Select a conversation</h3><p>Choose an NDR from the queue to view its timeline and chat.</p></div>}
                 </div>
               </div>
-              <div className="page-footer"><span><ShieldCheck size={14} /> Safe operations are on: explicit confirmation required before every TMS write.</span><button><CircleHelp size={14} /> Need help?</button></div>
+              <div className="page-footer"><span><ShieldCheck size={14} /> Safe operations are on: explicit confirmation required before every TMS write.</span><button onClick={() => setHelpOpen(true)}><CircleHelp size={14} /> Need help?</button></div>
             </section>
           ) : (
             <section className="chat-page">
@@ -414,6 +537,7 @@ function App() {
               <div className="chat-simulator">
                 <div className="simulator-rail">
                   <div className="simulator-title"><h2>Choose an NDR</h2><span className="count-pill">{conversations.length}</span></div>
+                  {chatAuthRequired && <div className="empty-list"><ShieldCheck size={18} /><span>Enter the ops password to list pilot chats.</span><button className="button button-dark" onClick={() => setPasswordOpen(true)}>Enter Ops password</button></div>}
                   {conversations.slice(0, 100).map((item) => <ConversationRow key={item.id} item={item} active={selectedId === item.id} onClick={() => void selectConversation(item.id)} />)}
                 </div>
                 <div className="simulator-body">
@@ -444,6 +568,37 @@ function App() {
 
       {error && <div className="toast"><Siren size={15} />{error}<button onClick={() => setError("")} aria-label="Dismiss"><X size={15} /></button></div>}
       {passwordOpen && <div className="modal-backdrop" onClick={() => setPasswordOpen(false)}><form className="password-modal" onSubmit={savePassword} onClick={(e) => e.stopPropagation()}><button type="button" className="modal-close" onClick={() => setPasswordOpen(false)}><X size={17} /></button><div className="modal-icon"><ShieldCheck size={20} /></div><h2>Ops console access</h2><p>Enter the configured operations password. Stored only in this browser session.</p><input type="password" value={passwordDraft} onChange={(e) => setPasswordDraft(e.target.value)} placeholder="OPS_PASSWORD" autoFocus /><button className="button button-dark" type="submit"><Check size={15} /> Save password</button></form></div>}
+      {brandsOpen && <div className="modal-backdrop" onClick={() => setBrandsOpen(false)}><div className="password-modal wide-modal" onClick={(e) => e.stopPropagation()}>
+        <button type="button" className="modal-close" onClick={() => setBrandsOpen(false)}><X size={17} /></button>
+        <div className="modal-icon"><SlidersHorizontal size={20} /></div>
+        <h2>Brand rules</h2>
+        <p>Configure tone, allowed actions, and supported languages per D2C brand. Opt-out is always allowed.</p>
+        <form className="brand-form" onSubmit={(e) => void saveBrandConfig(e)}>
+          <input value={brandFormName} onChange={(e) => setBrandFormName(e.target.value)} placeholder="Brand name (e.g. Nyra Skincare)" required />
+          <input value={brandFormTone} onChange={(e) => setBrandFormTone(e.target.value)} placeholder="Tone (e.g. warm and concise)" />
+          <div className="checkbox-row"><span>Actions:</span>{ALL_ACTIONS.map((action) => <label key={action}><input type="checkbox" checked={brandFormActions.includes(action)} onChange={() => toggleListValue(brandFormActions, action, setBrandFormActions)} />{humanize(action)}</label>)}</div>
+          <div className="checkbox-row"><span>Languages:</span>{ALL_LANGUAGES.map((lang) => <label key={lang}><input type="checkbox" checked={brandFormLangs.includes(lang)} onChange={() => toggleListValue(brandFormLangs, lang, setBrandFormLangs)} />{lang.toUpperCase()}</label>)}</div>
+          <button className="button button-dark" type="submit"><Check size={14} /> Save brand rule</button>
+        </form>
+        <div className="brand-list">
+          {brands.map((b) => <div className="brand-row" key={b.brand}>
+            <div><strong>{b.brand}</strong><small>{b.tone} · Actions: {b.allowed_actions.join(", ")} · Languages: {b.languages.join(", ")}</small></div>
+            <button type="button" className="icon-btn" title="Delete brand rule" onClick={() => void deleteBrandConfig(b.brand)}><Trash2 size={14} /></button>
+          </div>)}
+          {!brands.length && <div className="empty-list"><span>No custom brand rules yet. Default allows all actions and languages.</span></div>}
+        </div>
+      </div></div>}
+      {helpOpen && <div className="modal-backdrop" onClick={() => setHelpOpen(false)}><div className="password-modal wide-modal" onClick={(e) => e.stopPropagation()}>
+        <button type="button" className="modal-close" onClick={() => setHelpOpen(false)}><X size={17} /></button>
+        <div className="modal-icon"><CircleHelp size={20} /></div>
+        <h2>Operations guide</h2>
+        <ul className="help-list">
+          <li><strong>Safety gate:</strong> Every TMS write requires explicit customer confirmation and uses an idempotency key.</li>
+          <li><strong>Uncertain writes:</strong> If a TMS write times out, the app reconciles against the shipment state before escalating to <em>Handed to ops</em>.</li>
+          <li><strong>Wrong reschedule:</strong> Open the Shipment timeline tab to verify customer confirmation, idempotency key, and TMS write status; use <em>Take over</em> to message the customer directly.</li>
+          <li><strong>Voice escalation:</strong> For non-reply cases, trigger a voice call (simulated locally or dispatched via <code>VOICE_CALL_WEBHOOK_URL</code>).</li>
+        </ul>
+      </div></div>}
     </div>
   );
 }

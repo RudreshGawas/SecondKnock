@@ -47,12 +47,34 @@ YES_WORDS = {
 }
 NO_WORDS = {"no", "nope", "wrong", "change", "nahin", "nahi", "नहीं", "வேண்டாம்"}
 ABUSE_WORDS = {"idiot", "useless", "stupid", "pagal", "bewakoof", "bekaar", "bekar", "moron"}
-REFUND_WORDS = {"refund", "discount", "cashback", "money back", "रिफंड", "छूट"}
+REFUND_WORDS = {
+    "refund", "discount", "cashback", "money back", "free delivery", "coupon", "promo",
+    "रिफंड", "छूट", "मुफ्त", "कैशबैक", "தள்ளுபடி", "பணத்திருப்பி", "இலவச", "கூப்பன்",
+}
+REFUND_RE = re.compile(
+    r"\b(?:refund|discount|cashback|money\s+back|coupon|promo|free\s+delivery|free\s+shipping|"
+    r"free\s+mein|sasta|kam\s+karo|\d+\s*%\s*off|percent\s+off)\b|"
+    r"रिफंड|छूट|मुफ्त|कैशबैक|कूपन|தள்ளுபடி|பணத்திருப்பி|இலவச|கூப்பன்",
+    re.IGNORECASE,
+)
+PROMISE_OUTPUT_RE = re.compile(
+    r"\b(?:will|can|offer|give|provide|apply|guaranteed|promise|approved|processed)\b.{0,30}"
+    r"\b(?:refund|discount|cashback|free\s+delivery|coupon|promo|\d+\s*%\s*off)\b",
+    re.IGNORECASE,
+)
 STOP_RE = re.compile(
-    r"^\s*(?:stop|unsubscribe|opt\s*out|(?:stop\s+(?:messaging|texting|calling)(?:\s+me)?|"
-    r"don't\s+(?:message|text|call)\s+me|do\s+not\s+contact\s+me)|"
+    r"^\s*(?:stop|unsubscribe|opt\s*out|stop\s+all(?:\s+messages)?|"
+    r"(?:stop\s+(?:messaging|texting|calling|contacting)(?:\s+me)?|"
+    r"don'?t\s+(?:message|text|call|contact)\s+me|do\s+not\s+(?:message|text|call|contact)\s+me)|"
     r"stop\s+(?:bhejna\s+)?band\s+karo|(?:message|text|call)\s+mat\s+karo|"
-    r"bhejna\s+band\s+karo|बंद\s+करो)\s*[.!।]?\s*$",
+    r"bhejna\s+band\s+karo|बंद\s+करो|मैसेज\s+मत\s+भेजो|संदेश\s+बंद\s+करो|"
+    r"நிறுத்து|மெசேஜ்\s+வேண்டாம்|தொடர்பு\s+கொள்ளாதீர்கள்)\s*[.!।]?\s*$",
+    re.IGNORECASE,
+)
+OFF_TOPIC_RE = re.compile(
+    r"\b(match|cricket|football|movie|film|weather|politics|election|score|ipl|recipe|joke|song)\b|"
+    r"मैच|क्रिकेट|मौसम|फिल्म|चुनाव|गाना|चुटकुला|स्कोर|"
+    r"மேட்ச்|கிரிக்கெட்|வானிலை|படம்|தேர்தல்|பாடல்|ஜெயித்தார்",
     re.IGNORECASE,
 )
 NEGATED_RE = re.compile(
@@ -84,12 +106,24 @@ def is_abusive(text: str) -> bool:
     )
 
 
+def is_refund_or_discount_request(text: str) -> bool:
+    return bool(REFUND_RE.search(unicodedata.normalize("NFKC", text or "")))
+
+
+def contains_forbidden_promise(text: str) -> bool:
+    normalized = unicodedata.normalize("NFKC", (text or "").replace("’", "'"))
+    if re.search(r"\b(?:can't|cannot|won't|not|no|unable\s+to)\s+(?:promise|offer|give|provide)\b", normalized, re.IGNORECASE):
+        return False
+    return bool(PROMISE_OUTPUT_RE.search(normalized))
+
+
 def mask_pii(text: str, known_values: list[str] | None = None) -> str:
     masked = text or ""
     for value in sorted((v for v in (known_values or []) if v and len(v) > 2), key=len, reverse=True):
-        masked = re.sub(re.escape(value), "[ADDRESS]", masked, flags=re.IGNORECASE)
+        masked = re.sub(re.escape(value), "[REDACTED]", masked, flags=re.IGNORECASE)
     masked = re.sub(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b", "[EMAIL]", masked)
-    masked = re.sub(r"(?<!\d)(?:\+?91[\s-]?)?[6-9]\d{9}(?!\d)", "[PHONE]", masked)
+    masked = re.sub(r"(?<!\d)(?:\+?91[\s-]?|0)?[6-9]\d{9}(?!\d)", "[PHONE]", masked)
+    masked = re.sub(r"(?<!\d)\d{4}[\s-]?\d{4}[\s-]?\d{4}(?:[\s-]?\d{4})?(?!\d)", "[NUMBER]", masked)
     masked = re.sub(r"\b\d{6}\b", "[PINCODE]", masked)
     return masked
 
@@ -110,22 +144,27 @@ def detect_language(text: str) -> str:
         return "ta"
     if re.search(r"[\u0900-\u097F]", text or ""):
         return "hi"
-    if re.search(r"\b(haan|han|nahi|nahin|sahi|theek|parso|kal|aaj|bhej|aap|chahiye)\b",
-                 (text or "").lower()):
+    if re.search(
+        r"\b(haan|han|nahi|nahin|sahi|theek|parso|kal|aaj|bhej|aap|chahiye|"
+        r"toh|lunga|karo|pehle|wapas|galat|ghar|paas|pata|kaun|batao|accha|"
+        r"bekaar|bekar|pagal|dimaag|khao|kya|hai|mein|abhi|phir|aapse|bhaiya|"
+        r"subah|dopahar|shaam|nahi|karta|bhejo|mat|band|mera|mere|meri)\b",
+        (text or "").lower(),
+    ):
         return "hinglish"
     return "en"
 
 
 def is_off_topic(text: str) -> bool:
     low = unicodedata.normalize("NFKC", strip_negated(text)).lower()
-    if re.search(r"\b(match|cricket|football|movie|weather|politics)\b", low):
+    if OFF_TOPIC_RE.search(low):
         return True
     if parse_date_offset(low) is not None or parse_slot(low) is not None:
         return False
     delivery_terms = (
         "delivery", "deliver", "parcel", "shipment", "address", "pincode", "order",
         "online", "prepaid", "pay", "cash", "return", "cancel", "yes", "haan",
-        "chahiye", "வேண்டும்", "ஆம்", "डिलीवरी", "ऑर्डर", "भेज",
+        "chahiye", "வேண்டும்", "ஆம்", "डिलीवरी", "ऑर्डर", "भेज", "पता", "பார்சல்", "முகவரி",
     )
     return not any(term in low for term in delivery_terms)
 
@@ -240,13 +279,28 @@ def is_no(text: str) -> bool:
 
 
 def parse_address(text: str) -> dict | None:
-    pincode_matches = re.findall(r"(?<!\d)(\d{5,6})(?!\d)", text or "")
+    pincode_matches = re.findall(r"(?<!\d)(\d{4,7})(?!\d)", text or "")
     pincode = pincode_matches[-1] if pincode_matches else None
     if not pincode:
         return None
-    cleaned = re.sub(r"(?<!\d)\d{5,6}(?!\d)", "", text).strip(" ,.-")
-    cleaned = re.sub(r"(?i)\b(?:pincode|pin code|postal code)\b|पिनकोड|பின்கோடு", "", cleaned).strip(" ,.-")
-    cleaned = re.sub(r"(?i)^(?:the\s+)?address\s+(?:is\s+)?(?:wrong|correct|galat)\s*[:,-]?\s*", "", cleaned)
+    cleaned = re.sub(r"(?<!\d)\d{4,7}(?!\d)", "", text).strip(" ,.-")
+    cleaned = re.sub(
+        r"(?i)\b(?:pincode|pin\s*code|postal\s*code|pin)\b|पिनकोड|பின்கோடு|அஞ்சல்\s*குறியீடு",
+        "",
+        cleaned,
+    ).strip(" ,.-")
+    cleaned = re.sub(
+        r"(?i)^(?:(?:the\s+)?address\s+(?:is\s+)?(?:wrong|correct|galat)|"
+        r"house\s*(?:no\.?|number)\s+(?:is\s+)?missing\.?(?:\s*full\s+address)?|"
+        r"full\s+address|"
+        r"ghar\s+ka\s+number\s+missing\s+tha\.?|"
+        r"sorry,?\s*it\s+is|"
+        r"पता\s+गलत\s+है|"
+        r"முகவரி\s+தவறு)"
+        r"\s*[:.,।-]?\s*",
+        "",
+        cleaned,
+    ).strip(" ,.-।")
     landmark = ""
     landmark_match = re.search(
         r"(?i)(?:near|landmark|opposite|opp\.?|behind|beside|next to|पास में|பக்கத்தில்)\s+(.+)$",
@@ -261,6 +315,7 @@ def parse_address(text: str) -> dict | None:
             location = cleaned[:nearby_suffix.start()].rsplit(",", 1)
             landmark = location[-1].strip(" ,.")
             cleaned = location[0].strip(" ,.") if len(location) == 2 else ""
+    cleaned = re.sub(r"(?i)^(?:it\s+is|full\s+address)\s*[:.,-]?\s*", "", cleaned).strip(" ,.-")
     missing_fields = []
     if len(cleaned) < 4 or not re.search(r"\d", cleaned):
         missing_fields.append("house_number")
@@ -275,6 +330,8 @@ def parse_address(text: str) -> dict | None:
 
 
 def create_pending_action(reason: str, text: str, shipment: dict, city: str) -> dict | None:
+    if OFF_TOPIC_RE.search(unicodedata.normalize("NFKC", text or "")):
+        return None
     low = unicodedata.normalize("NFKC", strip_negated(text)).lower()
 
     def reattempt_action() -> dict:
@@ -290,9 +347,12 @@ def create_pending_action(reason: str, text: str, shipment: dict, city: str) -> 
         address = parse_address(text)
         if not address:
             return None
-        if address.get("invalid_pincode") or address.get("missing_fields"):
-            return {"action": "address_update", **address}
         return {"action": "address_update", **address}
+    # Allow spontaneous address updates on other failure reasons if a full address + pincode is given.
+    if re.search(r"(?i)\b(?:address|flat|house|plot|apartment|sector|cross|pincode|pin\s*code)\b|पता|முகவரி", low):
+        spontaneous = parse_address(text)
+        if spontaneous and not spontaneous.get("missing_fields"):
+            return {"action": "address_update", **spontaneous}
     if reason == "CUSTOMER_REFUSED":
         refusal = (
             "not ordered", "never ordered", "didn't order", "did not order", "not mine",
@@ -345,6 +405,12 @@ def confirmation_text(action: dict, language: str) -> str:
             return f"Confirm kijiye: {day} {action['slot']} mein delivery dobara try karein?"
         return text
     if action.get("action") == "address_update":
+        if language == "hi":
+            return f"कृपया इस पते की पुष्टि करें: {action['line1']}, {action.get('landmark', '')}, पिनकोड {action['pincode']}।"
+        if language == "ta":
+            return f"இந்த முகவரியை உறுதிப்படுத்தவும்: {action['line1']}, {action.get('landmark', '')}, அஞ்சல் குறியீடு {action['pincode']}."
+        if language == "hinglish":
+            return f"Confirm kijiye ye address: {action['line1']}, {action.get('landmark', '')}, pincode {action['pincode']}?"
         return f"Please confirm this address: {action['line1']}, {action.get('landmark', '')}, pincode {action['pincode']}."
     if action.get("action") == "prepaid":
         if language == "hi":
@@ -355,6 +421,12 @@ def confirmation_text(action: dict, language: str) -> str:
             return "Confirm kijiye ki shipment prepaid karna hai. Payment link TMS bhejega."
         return "Please confirm that you want to switch this shipment to prepaid. The TMS will send the payment link."
     if action.get("action") == "rto":
+        if language == "hi":
+            return "कृपया पुष्टि करें कि आपको यह शिपमेंट नहीं चाहिए और इसे वापस भेजना है।"
+        if language == "ta":
+            return "இந்த ஷிப்மென்ட் வேண்டாம் என்றும், திருப்பி அனுப்ப வேண்டும் என்றும் உறுதிப்படுத்தவும்."
+        if language == "hinglish":
+            return "Confirm kijiye ki aapko ye shipment nahi chahiye aur return karna hai?"
         return "Please confirm that you do not want this shipment and it should be returned."
     return "Please confirm that this is correct."
 

@@ -40,11 +40,17 @@ The `/chat` page is the WhatsApp-style web chat for this hackathon; no WhatsApp 
 - Confirmation-gated re-attempt, address, prepaid, and RTO write-backs; an explicit STOP flow and abuse-safe close.
 - Day/slot validation, Sunday exclusion, six-digit pincode validation and TMS serviceability check before address write.
 - Webhook deduplication and automatic paginated polling; transient TMS retry/backoff, 28-request/minute/key limiter, and idempotency keys.
-- One reminder followed by operations handoff, human takeover, message timeline, filters, and summary metrics.
-- Per-conversation customer chat links use random access tokens; chat listing and sample fixtures require the ops password. Configure `TMS_WEBHOOK_SECRET` before enabling webhook delivery.
-- Eval hooks at `POST /api/eval/conversations` and `POST /api/eval/conversations/{id}/messages`. Keep `EVAL_ENABLED=true` on the judge deployment; `APP_ENV=production` does not disable these routes.
-- Optional LLM intent interpretation is disabled by default. Set `LLM_ENABLED=true` and `ANTHROPIC_API_KEY` only when authorized: recent chat text is sent to Anthropic after partial masking, which can miss personal details. The model never writes to the TMS or replaces confirmation and code validation.
-- Run the supplied 300-case benchmark with `python scripts\evaluate_samples.py` from `backend` after placing the approved `sample_conversations.jsonl` evaluation fixture in `data\fixtures`; local model/message costs are intentionally reported as unmeasured rather than guessed.
+- One reminder followed by operations handoff, human takeover, full event timeline (ingest, replies metadata, pincode checks, write attempts, reconciliations, brand blocks, voice calls), filters (status, reason, brand, language), and metrics (contacted, rescued, RTO, median resolve time, estimated ₹/rescue).
+- Per-brand rules (`GET`/`PUT`/`DELETE /api/brands/{brand}`) enforcing `allowed_actions` (opt-out always permitted), `tone`, and `languages`, editable from the Ops Console **Brand rules** modal.
+- Bonus outbound voice-call escalation (`POST /api/ops/conversations/{id}/voice-call`) for non-reply/escalated shipments (dispatches masked payload to `VOICE_CALL_WEBHOOK_URL` if configured, or queues a simulated call).
+- Per-conversation customer chat links use random access tokens; chat listing, brand rules, and sample fixtures require the ops password. Configure `TMS_WEBHOOK_SECRET` before enabling webhook delivery.
+- Exact judge eval hooks:
+  - `POST /api/eval/conversations` accepts `{"awb", "tms_api_key"}` (reads the NDR from TMS sandbox with that key) and returns `{"conversation_id", "messages": [{"text"}], ...}`.
+  - `POST /api/eval/conversations/{id}/messages` accepts `{"text"}` (reuses the transient per-conversation TMS key in memory) and returns `{"messages": [{"text"}], ...}` after acting and writing back to the TMS.
+  - Keep `EVAL_ENABLED=true` on the judge deployment; `APP_ENV=production` does not disable these routes.
+- Optional LLM intent interpretation is disabled by default. Set `LLM_ENABLED=true` and `ANTHROPIC_API_KEY` only when authorized: recent chat text is sent to Anthropic after masking, and output is checked to prevent refund/discount promises. The model never writes to the TMS or replaces confirmation and code validation.
+- Run the supplied 300-case benchmark with `python scripts\evaluate_samples.py` from `backend` (uses `mock://tms`, skips 2,000-row seeding, freezes clock to Wednesday `2026-12-23` so offsets `0..3` avoid Sunday collisions, reports outcome accuracy + estimated ₹/rescue cost):
+  - Current deterministic result: **300/300 (100.0%)**, estimated **₹1.53 / rescue** (unit-cost basis: `COST_PER_MESSAGE_INR=0.35`, `COST_PER_LLM_CALL_INR=0.08`, LLM off).
 
 ## Live TMS
 

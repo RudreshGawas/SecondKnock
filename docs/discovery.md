@@ -32,6 +32,17 @@ The built-in `/chat` page provides the WhatsApp-style web chat required for the 
 | Customer PII exposure | No model calls in default mode; optional model mode discloses external processing and masks known PII; masking can miss details; no raw message logging; mask phone in ops UI; keep secrets in environment configuration |
 | Delayed first contact | Poll automatically every minute and create the customer conversation immediately on ingest |
 
-## Pilot rollout
+## Pilot rollout & week-1 metrics
 
-Start with one brand and a small order share. Before expanding, review wrong-write rate, time-to-reach, contact and rescue rates, opt-outs, takeovers, TMS failures, and measured cost against the manual desk. Keep the ops team able to take over and document corrections for every wrong write.
+Start with one brand and a small order share (10–20% of COD NDRs). Measure in week 1:
+- **Delivery outcome**: RTO %, re-attempt success %, rescued shipment count, confirmed RTO count.
+- **Funnel & speed**: time-to-first-contact (<30 min), contact rate, resolution rate, median time-to-resolve (<2 h).
+- **Safety & quality**: wrong-write rate (target <0.5%), opt-out rate, human takeover rate, TMS write failure/uncertain-write rate, brand-policy blocks.
+- **Unit economics**: estimated ₹ cost per rescued shipment (₹0.35/outbound message + ₹0.08/LLM call when enabled; benchmarked at ~₹1.53/rescue in deterministic mode vs Finance's ₹10 ceiling). Actual WhatsApp/BSP and LLM invoices replace estimates once live.
+
+## Wrong-reschedule investigation playbook (ops head walkthrough)
+
+1. Open the shipment in `/ops` and inspect **Shipment timeline** (`ndr_ingested` → `conversation_opened` → `customer_replied` → `action_proposed` → `tms_write_attempted` → `reattempt`).
+2. Verify the exact customer confirmation message, the parsed date/slot (IST calendar date, Sunday exclusion), and the `Idempotency-Key`.
+3. Reconcile against `GET /v1/shipments/{awb}` to confirm whether the issue was a mis-parsed intent, a stale customer reply, or a lost-response retry.
+4. Use **Take over** to apologise and reconfirm the right slot with the customer, update the TMS manually if needed, and add any missed phrasing to `scripts/evaluate_samples.py` so the regression stays fixed.
