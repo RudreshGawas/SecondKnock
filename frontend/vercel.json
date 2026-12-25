@@ -4,6 +4,7 @@
   "installCommand": "npm install",
   "rewrites": [
     { "source": "/chat", "destination": "/" },
-    { "source": "/ops", "destination": "/" }
+    { "source": "/ops", "destination": "/" },
+    { "source": "/analytics", "destination": "/" }
   ]
 }
