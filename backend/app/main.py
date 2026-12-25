@@ -1860,6 +1860,47 @@ def run_reminders(db: Session = Depends(get_db)):
     return process_reminders()
 
 
+@app.post("/api/ops/demo-chat", dependencies=[Depends(ops_access)])
+def ops_create_demo_chat(body: dict[str, Any] | None = None, db: Session = Depends(get_db)):
+    """Create a fresh active demo NDR conversation for live testing in /chat."""
+    data = body or {}
+    reason = str(data.get("reason_code") or "COD_NOT_READY")
+    if reason not in agent.REASON_OPENINGS:
+        raise HTTPException(422, "Unknown reason_code")
+    language = agent.normalize_language(data.get("language") or "en")
+    suffix = uuid.uuid4().hex[:8].upper()
+    ndr_id = f"DEMO-NDR-{suffix}"
+    awb = f"DLVDEMO{suffix}"
+    payload = {
+        "ndr_id": ndr_id,
+        "awb": awb,
+        "brand": str(data.get("brand") or "Wakefit"),
+        "reason_code": reason,
+        "language": language,
+        "cod_amount": int(data.get("cod_amount") or 1299),
+        "customer": {
+            "name": str(data.get("customer_name") or "Demo Customer"),
+            "phone": "9000000000",
+            "preferred_language": language,
+        },
+        "address": {"city": "Bengaluru", "pincode": "560001"},
+        "payment_mode": "COD",
+    }
+    ndr = NdrEvent(ndr_id=ndr_id, awb=awb, reason_code=reason, language=language, payload=payload)
+    db.add(ndr)
+    db.flush()
+    append_timeline(db, awb, "ndr_ingested", {
+        "ndr_id": ndr_id,
+        "reason_code": reason,
+        "brand": payload["brand"],
+        "source": "demo_ui",
+    })
+    conversation = create_conversation(db, ndr)
+    token = ensure_chat_token(db, conversation)
+    db.commit()
+    return {**serialize_conversation(get_conversation(db, conversation.id), include_messages=True), "chat_token": token}
+
+
 @app.get("/api/chat/conversations", dependencies=[Depends(ops_access)])
 def chat_list(limit: int = 100, db: Session = Depends(get_db)):
     rows = db.scalars(

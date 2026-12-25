@@ -131,6 +131,9 @@ function App() {
   const [briefLoading, setBriefLoading] = useState(false);
   const [brandOptions, setBrandOptions] = useState<string[]>([]);
   const [remindersRunning, setRemindersRunning] = useState(false);
+  const [creatingDemo, setCreatingDemo] = useState(false);
+  const [demoReason, setDemoReason] = useState("COD_NOT_READY");
+  const [demoLang, setDemoLang] = useState("en");
   const [detailView, setDetailView] = useState<"chat" | "timeline">("chat");
   const [tmsMode, setTmsMode] = useState("checking");
   const [aiInterpretationEnabled, setAiInterpretationEnabled] = useState(false);
@@ -466,6 +469,24 @@ function App() {
       window.setTimeout(() => setLinkCopied(false), 2500);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not create customer chat link");
+    }
+  }
+
+  async function createDemoChat() {
+    setCreatingDemo(true);
+    try {
+      const created = await request<Conversation>("/api/ops/demo-chat", {
+        method: "POST",
+        body: JSON.stringify({ reason_code: demoReason, language: demoLang }),
+      });
+      setConversations((prev) => [created, ...prev.filter((row) => row.id !== created.id)]);
+      setSelectedId(created.id);
+      setSelected(created);
+      setError("");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not create demo chat");
+    } finally {
+      setCreatingDemo(false);
     }
   }
 
@@ -819,7 +840,21 @@ function App() {
             </section>
           ) : (
             <section className="chat-page">
-              <div className="page-heading"><div><div className="eyebrow">PILOT PREVIEW <span>/</span> CUSTOMER CHAT</div><h1>Chat simulator</h1><p>Try the customer flow using a pilot NDR. No real messages are sent.</p></div><button className="button button-outline" onClick={() => setRoute("ops")}><ArrowLeft size={15} /> Back to operations</button></div>
+              <div className="page-heading">
+                <div><div className="eyebrow">PILOT PREVIEW <span>/</span> CUSTOMER CHAT</div><h1>Chat simulator</h1><p>Try the customer flow using a pilot NDR or start a fresh test chat.</p></div>
+                <div className="header-actions">
+                  <select value={demoReason} onChange={(e) => setDemoReason(e.target.value)} aria-label="Demo NDR reason" className="demo-select">
+                    {Object.entries(reasonLabels).map(([code, label]) => <option value={code} key={code}>{label}</option>)}
+                  </select>
+                  <select value={demoLang} onChange={(e) => setDemoLang(e.target.value)} aria-label="Demo language" className="demo-select">
+                    <option value="en">EN</option><option value="hinglish">Hinglish</option><option value="hi">HI</option><option value="ta">TA</option>
+                  </select>
+                  <button className="button button-dark" onClick={() => void createDemoChat()} disabled={creatingDemo || chatAuthRequired}>
+                    {creatingDemo ? "Starting…" : "+ New test chat"}
+                  </button>
+                  <button className="button button-outline" onClick={() => setRoute("ops")}><ArrowLeft size={15} /> Back to operations</button>
+                </div>
+              </div>
               <div className="chat-simulator">
                 <div className={`simulator-rail ${chatAuthRequired || !selected ? "mobile-visible" : ""}`}>
                   <div className="simulator-title"><h2>Choose an NDR</h2><span className="count-pill">{conversations.length}</span></div>

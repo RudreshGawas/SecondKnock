@@ -77,3 +77,11 @@ def test_quick_replies_button_flow_and_nlu_misses_endpoint(monkeypatch):
         assert body["pii_included"] is False
         assert "counts" in body and "review_queue" in body
         assert (body["counts"]["semantic_matches"] + body["counts"]["disambiguations"]) >= 1
+
+        demo = client.post("/api/ops/demo-chat", json={"reason_code": "COD_NOT_READY", "language": "hi"})
+        assert demo.status_code == 200
+        demo_body = demo.json()
+        assert demo_body["state"] == "collecting"
+        assert demo_body["language"] == "hi"
+        assert demo_body["chat_token"]
+        assert demo_body["quick_replies"]
