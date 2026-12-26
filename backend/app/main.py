@@ -1837,6 +1837,53 @@ def ops_human_message(conversation_id: str, body: MessageInput, db: Session = De
     return serialize_conversation(get_conversation(db, conversation_id), include_messages=True)
 
 
+@app.post("/api/ops/conversations/{conversation_id}/resolve", dependencies=[Depends(ops_access)])
+def ops_manual_resolve(conversation_id: str, body: dict[str, Any], db: Session = Depends(get_db)):
+    """Allow an operator to manually resolve an escalated or human-takeover conversation."""
+    conversation = get_conversation(db, conversation_id, for_update=True)
+    if conversation.opted_out or conversation.state == "opted_out":
+        raise HTTPException(409, "An opted-out conversation cannot be resolved manually")
+    outcome = str(body.get("outcome") or "").strip()
+    if outcome not in {"reattempt", "prepaid", "address_update", "rto"}:
+        raise HTTPException(422, "outcome must be one of: reattempt, prepaid, address_update, rto")
+    note = str(body.get("note") or "Resolved manually by operations team").strip()[:240]
+    conversation.outcome = outcome
+    conversation.state = "resolved"
+    conversation.pending_action = None
+    conversation.takeover = True
+    conversation.updated_at = current_time()
+    append_timeline(db, conversation.ndr.awb, "ops_manual_resolved", {
+        "conversation_id": conversation.id,
+        "outcome": outcome,
+        "note": note,
+    })
+    messages_by_outcome = {
+        "reattempt": {
+            "hi": "हमारी ऑपरेशंस टीम ने आपकी दोबारा डिलीवरी कन्फर्म कर दी है। धन्यवाद।",
+            "ta": "எங்கள் செயல்பாட்டுக் குழு உங்கள் மீண்டும் டெலிவரியை உறுதிப்படுத்தியுள்ளது. நன்றி.",
+            "hinglish": "Hamari operations team ne aapki re-delivery confirm kar di hai. Shukriya.",
+        }.get(conversation.language, "Our operations team has confirmed your re-attempt delivery. Thank you."),
+        "prepaid": {
+            "hi": "हमारी ऑपरेशंस टीम ने प्रीपेड अनुरोध दर्ज कर दिया है। भुगतान लिंक जल्द मिलेगा।",
+            "ta": "முன்பணம் செலுத்தும் கோரிக்கையை எங்கள் குழு பதிவு செய்துள்ளது. கட்டண இணைப்பு விரைவில் வரும்.",
+            "hinglish": "Hamari operations team ne prepaid request confirm kar di hai. Payment link jald milega.",
+        }.get(conversation.language, "Our operations team has confirmed your prepaid request. Your payment link will be sent shortly."),
+        "address_update": {
+            "hi": "हमारी ऑपरेशंस टीम ने आपका अपडेटेड पता कन्फर्म कर दिया है। धन्यवाद।",
+            "ta": "உங்கள் புதுப்பிக்கப்பட்ட முகவரியை எங்கள் குழு உறுதிப்படுத்தியுள்ளது. நன்றி.",
+            "hinglish": "Hamari operations team ne aapka updated address confirm kar diya hai. Shukriya.",
+        }.get(conversation.language, "Our operations team has confirmed your updated delivery address. Thank you."),
+        "rto": {
+            "hi": "हमारी ऑपरेशंस टीम ने शिपमेंट वापस करने का अनुरोध दर्ज कर लिया है।",
+            "ta": "ஷிப்மென்ட்டைத் திருப்பி அனுப்பும் கோரிக்கையை எங்கள் குழு பதிவு செய்துள்ளது.",
+            "hinglish": "Hamari operations team ne shipment return request confirm kar di hai.",
+        }.get(conversation.language, "Our operations team has confirmed your return request."),
+    }
+    create_message(db, conversation.id, "human", messages_by_outcome[outcome])
+    db.commit()
+    return serialize_conversation(get_conversation(db, conversation_id), include_messages=True)
+
+
 @app.get("/api/ops/metrics", dependencies=[Depends(ops_access)])
 def ops_metrics(db: Session = Depends(get_db)):
     total = db.scalar(select(func.count(Conversation.id))) or 0

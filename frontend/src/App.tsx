@@ -62,20 +62,28 @@ type AnalyticsData = {
 const CANNED_REPLIES: Record<string, { label: string; text: string }[]> = {
   en: [
     { label: "Confirm slot", text: "Hi, this is Dellivery ops. Could you confirm your preferred day and morning/afternoon/evening slot?" },
+    { label: "Payment link sent", text: "We’ve verified your prepaid switch request. Your payment link will arrive shortly from the brand/TMS." },
+    { label: "Re-attempt confirmed", text: "Good news — your re-attempt delivery is confirmed with our courier partner. Thank you!" },
     { label: "Sorry / recheck", text: "Apologies for the mix-up! We’re reviewing your delivery slot and will confirm the update shortly." },
     { label: "Support info", text: "For billing or refund queries, please contact the brand’s support team directly. I can help reschedule your parcel." },
   ],
   hinglish: [
     { label: "Confirm slot", text: "Hi, Dellivery ops team se. Delivery ke liye kaunsa din aur morning/afternoon/evening slot sahi rahega?" },
+    { label: "Payment link sent", text: "Aapka prepaid request confirm ho gaya hai. Payment link brand/TMS se jald aa jayega." },
+    { label: "Re-attempt confirmed", text: "Aapki re-delivery courier team ke saath confirm ho gayi hai. Shukriya!" },
     { label: "Sorry / recheck", text: "Galti ke liye sorry! Hum aapka delivery slot abhi check karke confirm kar rahe hain." },
     { label: "Support info", text: "Refund ya billing ke liye brand support team se contact karein. Main delivery reschedule mein help kar sakta hoon." },
   ],
   hi: [
     { label: "Confirm slot", text: "नमस्ते, मैं डिलीवरी ऑपरेशंस टीम से हूँ। कृपया सही दिन और सुबह/दोपहर/शाम का समय बताएं।" },
+    { label: "Payment link sent", text: "आपका प्रीपेड अनुरोध कन्फर्म हो गया है। भुगतान लिंक जल्द मिल जाएगा।" },
+    { label: "Re-attempt confirmed", text: "आपकी दोबारा डिलीवरी कूरियर टीम के साथ कन्फर्म हो गई है। धन्यवाद!" },
     { label: "Sorry / recheck", text: "असुविधा के लिए खेद है। हम आपका डिलीवरी समय जाँचकर जल्द पुष्टि करेंगे।" },
   ],
   ta: [
     { label: "Confirm slot", text: "வணக்கம், டெலிவரி குழுவிலிருந்து. உங்களுக்கு வசதியான நாள் மற்றும் நேரத்தைத் தெரிவியுங்கள்." },
+    { label: "Payment link sent", text: "உங்கள் முன்பணக் கோரிக்கை உறுதிப்படுத்தப்பட்டது. கட்டண இணைப்பு விரைவில் வரும்." },
+    { label: "Re-attempt confirmed", text: "மீண்டும் டெலிவரி உறுதிப்படுத்தப்பட்டது. நன்றி!" },
   ],
 };
 
@@ -442,6 +450,22 @@ function App() {
     }
   }
 
+  async function manualResolve(outcome: "reattempt" | "prepaid" | "rto" | "address_update") {
+    if (!selected) return;
+    try {
+      const updated = await request<Conversation>(`/api/ops/conversations/${selected.id}/resolve`, {
+        method: "POST",
+        body: JSON.stringify({ outcome }),
+      });
+      setSelected(updated);
+      setError(`Marked ${selected.awb} resolved (${humanize(outcome)}).`);
+      void loadOps();
+      void loadOpsDetail();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not resolve conversation");
+    }
+  }
+
   async function requestVoiceCall() {
     if (!selected) return;
     setVoiceCalling(true);
@@ -732,9 +756,18 @@ function App() {
                           {!selected.opted_out && !["resolved", "closed_refused"].includes(selected.state) && (
                             <button className="button button-outline" onClick={() => void requestVoiceCall()} disabled={voiceCalling}><PhoneCall size={14} />{voiceCalling ? "Calling…" : "Voice call"}</button>
                           )}
-                          {selected.state === "handed_to_ops" && selected.pending_action && <button className="button button-warning" onClick={() => void retryPendingWrite()}><Activity size={14} />Retry TMS write</button>}
+                          {["handed_to_ops", "human"].includes(selected.state) && selected.pending_action && <button className="button button-warning" onClick={() => void retryPendingWrite()}><Activity size={14} />Retry TMS write</button>}
                         </div>
                       </div>
+                      {["handed_to_ops", "human"].includes(selected.state) && !selected.opted_out && (
+                        <div className="resolve-bar">
+                          <span>Manual resolve:</span>
+                          <button type="button" onClick={() => void manualResolve("reattempt")}>Rescued (Re-attempt)</button>
+                          <button type="button" onClick={() => void manualResolve("prepaid")}>Mark Prepaid</button>
+                          <button type="button" onClick={() => void manualResolve("address_update")}>Address Fixed</button>
+                          <button type="button" className="rto-btn" onClick={() => void manualResolve("rto")}>Confirm RTO</button>
+                        </div>
+                      )}
                       {["resolved", "closed_refused", "opted_out", "human", "handed_to_ops"].includes(selected.state) &&
                         <div className="chat-status-banner">{selected.state === "resolved" ? `This delivery conversation is complete${selected.outcome ? ` (${humanize(selected.outcome)})` : ""}.` : selected.state === "opted_out" ? "This customer has opted out of further messages." : selected.state === "closed_refused" ? "This conversation is closed." : "An operations team member is handling this conversation."}</div>}
                       {selected.takeover && !selected.opted_out && !["resolved", "closed_refused", "handed_to_ops"].includes(selected.state) && (

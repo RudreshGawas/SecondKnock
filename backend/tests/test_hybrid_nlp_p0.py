@@ -185,3 +185,26 @@ def test_qa_regressions_interrogative_prepaid_switch_and_health(monkeypatch):
         assert "prepaid" not in ph["reply"].lower()
         assert "otp" not in ph["reply"].lower()
         assert "http" not in ph["reply"].lower()
+
+
+def test_ops_manual_resolve_and_opted_out_protection():
+    conv_id = f"test-manual-res-{uuid.uuid4().hex}"
+    opt_id = f"test-manual-opt-{uuid.uuid4().hex}"
+    with TestClient(app) as client:
+        client.post("/api/eval/conversations", json={
+            "conversation_id": conv_id, "reason_code": "COD_NOT_READY", "language": "en",
+        })
+        client.post(f"/api/ops/conversations/{conv_id}/takeover")
+        res = client.post(f"/api/ops/conversations/{conv_id}/resolve", json={"outcome": "prepaid"})
+        assert res.status_code == 200
+        assert res.json()["state"] == "resolved"
+        assert res.json()["outcome"] == "prepaid"
+        tl = client.get(f"/api/ops/conversations/{conv_id}/timeline").json()
+        assert any(e["event_type"] == "ops_manual_resolved" for e in tl)
+
+        client.post("/api/eval/conversations", json={
+            "conversation_id": opt_id, "reason_code": "COD_NOT_READY", "language": "en",
+        })
+        client.post(f"/api/eval/conversations/{opt_id}/messages", json={"text": "STOP"})
+        blocked = client.post(f"/api/ops/conversations/{opt_id}/resolve", json={"outcome": "reattempt"})
+        assert blocked.status_code == 409

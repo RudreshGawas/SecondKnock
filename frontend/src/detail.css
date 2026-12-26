@@ -7,3 +7,5 @@
 .quick-reply-bar{display:flex;flex-wrap:wrap;gap:7px;padding:8px 14px;background:#f4faf7;border-top:1px solid #e1eee7;flex-shrink:0}.quick-reply-bar button{border:1px solid #198261;background:#fff;color:#116c50;border-radius:18px;padding:6px 12px;font-size:10px;font-weight:600;transition:background .15s,color .15s}.quick-reply-bar button:hover{background:#14785a;color:#fff}
 
 .demo-select{height:34px;border:1px solid #dfe6e2;border-radius:7px;background:#fff;color:#4f5f57;font-size:10px;padding:0 8px;outline:0}
+
+.resolve-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:7px 14px;background:#f8fbf9;border-top:1px solid #edf1ee;font-size:9px;color:#526158;flex-shrink:0}.resolve-bar span{font-weight:600;margin-right:2px}.resolve-bar button{border:1px solid #c5dfd2;background:#fff;color:#14684d;border-radius:6px;padding:4px 9px;font-size:9px;font-weight:600}.resolve-bar button:hover{background:#eaf5ef}.resolve-bar button.rto-btn{border-color:#e9c7c7;color:#9f3f3f}.resolve-bar button.rto-btn:hover{background:#fcf0f0}
