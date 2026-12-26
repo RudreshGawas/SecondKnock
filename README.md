@@ -132,9 +132,6 @@ $tenant.api_key
 
 ## AI Usage Log
 
-Development of this repository used an AI coding assistant (Google Antigravity) for:
-- Auditing existing backend/frontend code against the live TMS sandbox schema and hackathon rubric.
-- Fixing TMS integration bugs (`payment-mode {"mode": "prepaid"}`, paginated `GET /v1/ndr?awb=...` unwrapping, `PREPAID_PENDING` lost-response reconciliation, multi-format pagination).
-- Building and debugging the local TF-IDF intent matcher (`nlu.py`), quick-reply buttons, analytics/ROI engine (`analytics.py`), Audit summary card, manual ops resolution, multi-provider guarded Tier-3 adapter (`llm.py`), and mobile UI fixes.
-- Writing and running pytest regression/red-team tests (`58/58` passing), the 300-sample evaluation harness (`300/300`), live sandbox smoke tests, and drafting `ARCHITECTURE.md` / documentation updates.
-- All code, safety constraints, live deployment configuration, and final verification were reviewed and approved by the author.
+A detailed, commit-by-commit breakdown (tools used, human oversight, privacy safeguards, AI mistakes caught/rejected, and verification evidence) is documented in **[AI_USAGE_LOG.md](AI_USAGE_LOG.md)**.
+
+**Summary:** Google Antigravity assisted with auditing the codebase against the live TMS sandbox schema, fixing integration/NLU/UI bugs, building the local TF-IDF matcher, quick-reply buttons, analytics/ROI engine, guarded Tier-3 LLM adapter, manual ops resolution, test suites (`58/58` pytest, `300/300` eval), and documentation (`ARCHITECTURE.md`, `README.md`, `AI_USAGE_LOG.md`). All architecture decisions, safety constraints, deployment configs, and final checks were reviewed and approved by the author.
