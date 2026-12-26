@@ -543,6 +543,16 @@ def parse_address(text: str) -> dict | None:
     return fields
 
 
+_INTERROGATIVE_PREPAID_RE = re.compile(
+    r"(?i)(?:is\s+it\s+safe|how\s+(?:do|does|can|to)|what\s+(?:if|happens)|"
+    r"should\s+i|can\s+i\s+trust|safe\s+to\s+pay|kya\s+(?:ye|yeh)\s+safe)"
+)
+
+
+def is_prepaid_question(text: str) -> bool:
+    return bool(_INTERROGATIVE_PREPAID_RE.search(unicodedata.normalize("NFKC", text or "")))
+
+
 def create_pending_action(reason: str, text: str, shipment: dict, city: str) -> dict | None:
     if OFF_TOPIC_RE.search(unicodedata.normalize("NFKC", text or "")):
         return None
@@ -596,7 +606,7 @@ def create_pending_action(reason: str, text: str, shipment: dict, city: str) -> 
             "ऑनलाइन", "लिंक भेज", "आनलाइन", "ஆன்லைனில்",
             "ஆன்லைன்", "இணையம்", "லிங்க்",
         ))
-        if explicit_prepaid:
+        if explicit_prepaid and not is_prepaid_question(text):
             return {"action": "prepaid"}
         offset = parse_date_offset(text)
         slot = parse_slot(text)

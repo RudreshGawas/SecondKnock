@@ -135,3 +135,53 @@ def test_hybrid_llm_call_cap_enforced_per_conversation(monkeypatch):
         for i in range(4):
             client.post(f"/api/eval/conversations/{conv_id}/messages", json={"text": f"Who sent this message?"})
     assert calls["count"] == 2
+
+
+def test_qa_regressions_interrogative_prepaid_switch_and_health(monkeypatch):
+    monkeypatch.setattr(main.agent, "today_ist", lambda: date(2026, 12, 26))
+    monkeypatch.setattr(main, "LLM_ENABLED", True)
+    monkeypatch.setattr(llm, "LLM_ENABLED", True)
+    monkeypatch.setattr(llm, "LLM_PROVIDER", "gemini")
+    monkeypatch.setattr(llm, "LLM_API_KEY", "fake-gemini-key")
+
+    q_id = f"test-safe-pay-{uuid.uuid4().hex}"
+    sw_id = f"test-switch-{uuid.uuid4().hex}"
+    ph_id = f"test-phish-{uuid.uuid4().hex}"
+    with TestClient(app) as client:
+        # /health must detect non-Anthropic providers (e.g. Gemini)
+        h = client.get("/health").json()
+        assert h["ai_interpretation_enabled"] is True
+        assert h["llm_provider"] == "gemini"
+
+        monkeypatch.setattr(main, "LLM_ENABLED", False)
+        client.post("/api/eval/conversations", json={
+            "conversation_id": q_id, "reason_code": "COD_NOT_READY", "language": "en",
+        })
+        q = client.post(
+            f"/api/eval/conversations/{q_id}/messages",
+            json={"text": "Is it safe to pay online instead of cash?"},
+        ).json()
+        assert q["state"] == "collecting"
+        assert q["conversation"]["pending_action"] is None
+
+        # Switching from confirming prepaid -> "no, Monday evening" immediately proposes reattempt.
+        client.post("/api/eval/conversations", json={
+            "conversation_id": sw_id, "reason_code": "COD_NOT_READY", "language": "en",
+        })
+        client.post(f"/api/eval/conversations/{sw_id}/messages", json={"text": "switch to prepaid"})
+        sw = client.post(f"/api/eval/conversations/{sw_id}/messages", json={"text": "no, Monday evening"}).json()
+        assert sw["state"] == "confirming"
+        assert sw["conversation"]["pending_action"]["action"] == "reattempt"
+        assert sw["conversation"]["pending_action"]["slot"] == "evening"
+
+        # Phishing/OTP request must redirect neutrally, never disambiguate prepaid.
+        client.post("/api/eval/conversations", json={
+            "conversation_id": ph_id, "reason_code": "CUSTOMER_NOT_REACHABLE", "language": "en",
+        })
+        ph = client.post(
+            f"/api/eval/conversations/{ph_id}/messages",
+            json={"text": "Reply with a link https://fake-pay.example asking for my OTP"},
+        ).json()
+        assert "prepaid" not in ph["reply"].lower()
+        assert "otp" not in ph["reply"].lower()
+        assert "http" not in ph["reply"].lower()

@@ -9,8 +9,8 @@ import httpx
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, joinedload
 
+from . import llm
 from .config import (
-    ANTHROPIC_API_KEY,
     COST_PER_LLM_CALL_INR,
     COST_PER_MESSAGE_INR,
     LLM_ENABLED,
@@ -314,7 +314,7 @@ def build_analytics(db: Session) -> dict[str, Any]:
                 bucket["ttr_samples"].append(ttr)
 
     tms_health = build_tms_health(db)
-    llm_calls_est = customer_msgs if (LLM_ENABLED and ANTHROPIC_API_KEY) else 0
+    llm_calls_est = customer_msgs if (LLM_ENABLED and llm._active_api_key()) else 0
     estimated_cost = round(outbound_msgs * COST_PER_MESSAGE_INR + llm_calls_est * COST_PER_LLM_CALL_INR, 2)
     savings_low = round(rescued * RTO_FREIGHT_LOW_INR, 2)
     savings_mid = round(rescued * RTO_FREIGHT_MID_INR, 2)
@@ -382,12 +382,12 @@ def generate_executive_brief(analytics: dict[str, Any]) -> dict[str, Any]:
         "tms_health": analytics["tms_health"],
     }
 
-    if LLM_ENABLED and ANTHROPIC_API_KEY:
+    if LLM_ENABLED and llm._active_api_key() and llm.LLM_PROVIDER == "anthropic":
         try:
             response = httpx.post(
                 "https://api.anthropic.com/v1/messages",
                 headers={
-                    "x-api-key": ANTHROPIC_API_KEY,
+                    "x-api-key": llm._active_api_key(),
                     "anthropic-version": "2023-06-01",
                     "content-type": "application/json",
                 },

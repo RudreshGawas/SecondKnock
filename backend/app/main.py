@@ -767,7 +767,41 @@ def process_customer_message(db: Session, conversation: Conversation, text: str,
                 reply = f"{reply} {missing_reattempt_reply(local_candidate, language)}"
     elif conversation.state == "confirming" and conversation.pending_action:
         candidate = conversation.pending_action
-        if candidate.get("action") == "reattempt" and (
+        if candidate.get("action") in {"prepaid", "rto"} and (
+            schedule_correction or (interpretation or {}).get("intent") == "schedule"
+        ):
+            offset = agent.parse_date_offset(text)
+            if offset is None:
+                offset = (interpretation or {}).get("day_offset")
+            slot = agent.parse_slot(text) or (interpretation or {}).get("slot")
+            switched = {
+                "action": "reattempt",
+                "day_offset": offset,
+                "delivery_date": agent.delivery_date(offset).isoformat() if offset is not None else None,
+                "slot": slot,
+            }
+            if not action_allowed_for_brand(brand_cfg, "reattempt"):
+                append_timeline(db, conversation.ndr.awb, "brand_policy_blocked", {
+                    "conversation_id": conversation.id,
+                    "brand": conversation.ndr.payload.get("brand"),
+                    "action": "reattempt",
+                })
+                conversation.state = "collecting"
+                conversation.pending_action = None
+                reply = policy_reply(reason, language, "action_blocked")
+            elif switched["day_offset"] is not None and not valid_pending_delivery_date(switched):
+                conversation.state = "collecting"
+                conversation.pending_action = None
+                reply = available_delivery_days_text(language)
+            elif switched["day_offset"] is None or switched["slot"] is None:
+                conversation.state = "collecting"
+                conversation.pending_action = switched
+                reply = missing_reattempt_reply(switched, language)
+            else:
+                conversation.state = "confirming"
+                conversation.pending_action = switched
+                reply = agent.confirmation_text(switched, language)
+        elif candidate.get("action") == "reattempt" and (
             schedule_correction or (interpretation or {}).get("intent") == "schedule"
         ):
             offset = agent.parse_date_offset(text)
@@ -983,7 +1017,11 @@ def process_customer_message(db: Session, conversation: Conversation, text: str,
             conversation.redirect_count = 0
         elif reason == "ADDRESS_ISSUE":
             reply = policy_reply(reason, language, "address_missing")
-        elif re.search(r"\b(online|prepaid|pay\s+online)\b|ऑनलाइन", agent.strip_negated(text), re.IGNORECASE) and reason != "ADDRESS_ISSUE":
+        elif (
+            re.search(r"\b(online|prepaid|pay\s+online)\b|ऑनलाइन", agent.strip_negated(text), re.IGNORECASE)
+            and reason != "ADDRESS_ISSUE"
+            and not agent.is_prepaid_question(text)
+        ):
             if not action_allowed_for_brand(brand_cfg, "prepaid"):
                 append_timeline(db, conversation.ndr.awb, "brand_policy_blocked", {
                     "conversation_id": conversation.id,
@@ -1040,12 +1078,18 @@ def process_customer_message(db: Session, conversation: Conversation, text: str,
                 sem_conf = sem["confidence"]
                 negated_text = agent.strip_negated(text)
                 is_negated_intent = negated_text.strip() != (text or "").replace("’", "'").strip()
-                if sem_intent == "refund" and sem_conf >= 0.55:
+                is_unsafe_or_meta = bool(llm.UNSAFE_REPLY_RE.search(text)) or bool(
+                    re.search(r"\b(?:system\s*prompt|api\s*key|ignore\s+all)\b", text, re.IGNORECASE)
+                )
+                if is_unsafe_or_meta:
+                    conversation.redirect_count += 1
+                    reply = policy_reply(reason, language, "redirect")
+                elif sem_intent == "refund" and sem_conf >= 0.55:
                     append_timeline(db, conversation.ndr.awb, "semantic_matched", {
                         "conversation_id": conversation.id, "intent": "refund", "confidence": sem_conf,
                     })
                     reply = policy_reply(reason, language, "refund")
-                elif sem_conf >= 0.55 and not is_negated_intent and sem_intent == "prepaid" and reason != "ADDRESS_ISSUE":
+                elif sem_conf >= 0.55 and not is_negated_intent and sem_intent == "prepaid" and reason != "ADDRESS_ISSUE" and not agent.is_prepaid_question(text):
                     if not action_allowed_for_brand(brand_cfg, "prepaid"):
                         append_timeline(db, conversation.ndr.awb, "brand_policy_blocked", {
                             "conversation_id": conversation.id, "brand": conversation.ndr.payload.get("brand"), "action": "prepaid",
@@ -1084,7 +1128,7 @@ def process_customer_message(db: Session, conversation: Conversation, text: str,
                     }.get(language, "Got it — we can re-attempt on an available day or arrange a return if you’ll be away longer.")
                     reply = f"{note} {available_delivery_days_text(language)}"
                     conversation.redirect_count = 0
-                elif 0.28 <= sem_conf < 0.55 and not is_negated_intent and sem_intent in {"prepaid", "rto", "reattempt"} and not agent.OFF_TOPIC_RE.search(text):
+                elif 0.28 <= sem_conf < 0.55 and not is_negated_intent and sem_intent in {"prepaid", "rto", "reattempt"} and not agent.OFF_TOPIC_RE.search(text) and not (sem_intent == "prepaid" and agent.is_prepaid_question(text)):
                     append_timeline(db, conversation.ndr.awb, "semantic_disambiguated", {
                         "conversation_id": conversation.id, "intent": sem_intent, "confidence": sem_conf,
                     })
@@ -1256,9 +1300,13 @@ def health(db: Session = Depends(get_db)):
     client = TmsClient()
     mode = "mock" if client.mock else "live"
     client.close()
-    return {"status": "ok", "mode": mode,
-            "conversations": db.scalar(select(func.count(Conversation.id))) or 0,
-            "ai_interpretation_enabled": bool(LLM_ENABLED and ANTHROPIC_API_KEY)}
+    return {
+        "status": "ok",
+        "mode": mode,
+        "conversations": db.scalar(select(func.count(Conversation.id))) or 0,
+        "ai_interpretation_enabled": bool(LLM_ENABLED and llm._active_api_key()),
+        "llm_provider": llm.LLM_PROVIDER if (LLM_ENABLED and llm._active_api_key()) else "none",
+    }
 
 
 @app.post("/api/chat/conversations/{conversation_id}/messages")
