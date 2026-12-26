@@ -1,16 +1,56 @@
 # Dellivery NDR Rescue
 
-Local-first pilot application for handling failed deliveries (NDRs), getting customer-confirmed resolutions, and recording actions in a TMS. Includes a FastAPI backend, a React/Vite chat simulator and ops console, the supplied pilot fixtures, and a mock TMS mode.
+Pilot application for rescuing failed cash-on-delivery (COD) deliveries over a WhatsApp-style web chat in **English, Hinglish, Hindi, and Tamil**, confirming resolutions with customers, and writing outcomes back idempotently to the TMS — with a full operations console, ROI analytics dashboard, and audit trail.
 
-## Requirements
+- **Live Ops Console:** https://second-knock-smoky.vercel.app/ops
+- **Live Analytics Dashboard:** https://second-knock-smoky.vercel.app/analytics
+- **Live Customer Chat Simulator:** https://second-knock-smoky.vercel.app/chat
+- **Live Backend API:** https://secondknock-5xo8.onrender.com (health: `/health`, docs: `/docs`)
+- **Discovery Note:** [docs/discovery.md](docs/discovery.md)
+- **Architecture & Data Model:** [ARCHITECTURE.md](ARCHITECTURE.md)
+
+*(Note: on Render's free tier, the backend may sleep after ~15 min of idle and take ~30–50s to wake on the first request.)*
+
+---
+
+## Test Logins & Reviewer Access
+
+No secrets are committed to this repository.
+
+- **Deployed Ops Console / Analytics / Chat list:** Protected by `X-Ops-Password` (`OPS_PASSWORD`). Reviewers can use the password provided in the hackathon submission portal notes. Click **Sign in** in the top-right header (or **Enter Ops password** in the locked card).
+- **Automated judge eval hooks (no ops password required when `EVAL_ENABLED=true`):**
+  - `POST https://secondknock-5xo8.onrender.com/api/eval/conversations` with `{"awb": "<sandbox-awb>", "tms_api_key": "<tenant-key>"}` → returns `{"conversation_id": "...", "messages": [{"text": "..."}], ...}`
+  - `POST https://secondknock-5xo8.onrender.com/api/eval/conversations/{id}/messages` with `{"text": "<customer reply>"}` → returns `{"messages": [{"text": "..."}], ...}` after acting and writing back to the TMS.
+- **Local development:** Leaving `OPS_PASSWORD` blank in `.env` allows open local access on `http://localhost:5173/ops`.
+
+---
+
+## Feature Status
+
+| Requirement | Status | Summary |
+|---|---|---|
+| **M1** Discovery note (`docs/discovery.md`) | ✅ Done | ≤2 pages: users, current process, measurable targets, scope/non-scope, risks, week-1 rollout, wrong-reschedule playbook. |
+| **M2** TMS integration | ✅ Done | Retries + exponential backoff, `Retry-After` (seconds & HTTP-date), 28 rpm/key rate limiter, multi-format pagination, `Idempotency-Key`, lost-response reconciliation against live sandbox fields (`PREPAID_PENDING`, `next_attempt`, `address`, `RTO_CONFIRMED`, `opted_out`). |
+| **M3** Conversation agent | ✅ Done | All 5 failure reasons, `en`/`hinglish`/`hi`/`ta` (+ Tanglish), explicit confirmation gate, 1 reminder (20m) → ops handoff (35m), polite abuse close, WhatsApp-style quick-reply buttons, targeted missing-field prompts, multi-intent refund+schedule, negation-aware date/slot parsing, segment-based address parser. |
+| **M4** Write-back & timeline | ✅ Done | Confirmed writes for re-attempt, address update, prepaid (`{"mode": "prepaid"}`), RTO, and opt-out; full per-shipment timeline + **Audit summary card** (`GET /api/ops/conversations/{id}/audit`). |
+| **M5** Ops console | ✅ Done | Live queue with status/reason/brand/language filters, mobile-responsive layout, human takeover + 5 localized canned replies, **manual resolve** (`POST /api/ops/conversations/{id}/resolve`), **Retry TMS write**, **Run reminders**, **Export CSV**, **`+ New test chat`**, and `/analytics` (ROI, freight savings, 6-stage funnel, SLA aging, TMS health, NLU misses loop). |
+| **M6** Safety | ✅ Done | Zero PII egress by default (`LLM_ENABLED=false`), PII masking in prompts/logs/UI/CSV, CSV formula-injection neutralization, zero refund/discount promises, `STOP` (incl. `"dont message me again"`) overrides takeover, prompt-injection/OTP/URL redirect guards. |
+| **G1** Eval harness & ₹/rescue | ✅ Done | `backend/scripts/evaluate_samples.py`: **300/300 (100.0%)**, perfect diagonal confusion matrix, estimated **₹1.53 / rescue** (vs ₹10 ceiling). |
+| **G2** Brand config | ✅ Partial (core live) | `GET`/`PUT`/`DELETE /api/brands/{brand}` + Brand rules modal. `allowed_actions` is enforced at runtime (opt-out always allowed); `tone` and `languages` are stored as Phase 2 configuration hooks. |
+| **Bonus** Pincode serviceability check | ✅ Done | Live `GET /v1/pincodes/{pin}` check before confirmation and before write; TMS outage escalates safely instead of falsely rejecting valid pincodes. |
+| **Bonus** Hindi & Tamil script replies | ✅ Done | Native Devanagari (`hi`) and Tamil (`ta`) script templates, confirmations, reminders, handoffs, and quick-reply buttons. |
+| **Bonus** Outbound voice call | ✅ Done | `POST /api/ops/conversations/{id}/voice-call` (blocks opted-out customers; dispatches masked payload to `VOICE_CALL_WEBHOOK_URL` or queues simulated call). |
+| **Phase 2 (not yet built)** | 🔜 Planned | Live WhatsApp Business BSP onboarding, private-VPC `IndicBERT` / `LaBSE` model behind `nlu.classify_intent()`, real voice-call callback webhook, automated weekly NLU retraining job. |
+
+---
+
+## Requirements & Local Setup
 
 - Python 3.11+
 - Node.js 20+
 
-## Run locally
-
-1. Copy `.env.example` to `.env`. The defaults use SQLite and the local mock TMS; no external credentials are needed.
-2. Start the API:
+1. Copy `.env.example` to `.env`. Defaults use SQLite and the local mock TMS (`mock://tms`) — no external credentials required.
+2. Start the backend API:
 
    ```powershell
    cd backend
@@ -20,9 +60,9 @@ Local-first pilot application for handling failed deliveries (NDRs), getting cus
    uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
    ```
 
-   If the approved local `data\fixtures\ndr_events.jsonl` file is present, the first development start imports its NDR events into `data\ndr_rescue.db`. Pilot fixtures are excluded from source control because they may contain customer personal data.
+   If `data\fixtures\ndr_events.jsonl` is present locally, the first development startup imports it into `data\ndr_rescue.db`. Pilot fixtures are gitignored because they may contain customer PII.
 
-3. In a second terminal, start the UI:
+3. In a second terminal, start the frontend:
 
    ```powershell
    cd frontend
@@ -30,81 +70,68 @@ Local-first pilot application for handling failed deliveries (NDRs), getting cus
    npm run dev
    ```
 
-4. Open `http://localhost:5173/ops` for the operations console or `/chat` for the customer chat simulator. API health is at `http://localhost:8000/health`; interactive API docs are at `/docs`.
+4. Open `http://localhost:5173/ops`, `/analytics`, or `/chat`. API health is at `http://localhost:8000/health` and OpenAPI docs at `/docs`.
 
-The `/chat` page is the WhatsApp-style web chat for this hackathon; no WhatsApp Business account or onboarding is required.
+---
 
-## What works in the pilot
+## Environment Variables (`.env.example`)
 
-- Separate NDR workflows for all five failure reasons; English, Hindi, Hinglish, and Tamil opening templates.
-- Confirmation-gated re-attempt, address, prepaid, and RTO write-backs; an explicit STOP flow and abuse-safe close.
-- Day/slot validation, Sunday exclusion, six-digit pincode validation and TMS serviceability check before address write.
-- Webhook deduplication and automatic paginated polling; transient TMS retry/backoff, 28-request/minute/key limiter, and idempotency keys.
-- One reminder followed by operations handoff, human takeover with localized canned replies, full event timeline + **Audit summary card** (`GET /api/ops/conversations/{id}/audit`), filters (status, reason, brand dropdown, language), **Run reminders** button, **Export CSV** (masked phones only), and summary metrics.
-- Dedicated **Analytics** view (`/analytics`, `GET /api/ops/analytics`, `GET /api/ops/tms-health`) showing avoided RTO freight savings (`₹150–₹200`, midpoint `₹175`), net savings & ROI multiple, 6-stage rescue funnel, SLA aging buckets, TMS reliability counters (confirmed, retried, lost-response reconciled, uncertain, pincode checks), breakdowns by reason/language/brand, rule-based insights, and an executive brief endpoint (`POST /api/ops/analytics/ai-brief`, `pii_sent: false`).
-- Per-brand rules (`GET`/`PUT`/`DELETE /api/brands/{brand}`) editable from the **Brand rules** modal: `allowed_actions` is enforced at runtime (opt-out is always permitted), while `tone` and `languages` are stored as Phase 2 configuration hooks.
-- Zero-LLM-in-chat privacy architecture: live customer messages are handled deterministically inside the backend (`agent.py`) with zero PII leaving the server — supporting greetings, explicit language switches (`"English please"`), negation-aware dates/slots (`"kal nahi, parso, not morning evening"`), out-of-window date & Sunday guidance (`"27/12/2027"`), and Tanglish/Hinglish synonyms.
-- Bonus outbound voice-call escalation (`POST /api/ops/conversations/{id}/voice-call`) for non-reply/escalated shipments (dispatches masked payload to `VOICE_CALL_WEBHOOK_URL` if configured, or queues a simulated call).
-- Per-conversation customer chat links use random access tokens; chat listing, analytics, brand rules, and sample fixtures require the ops password. Configure `TMS_WEBHOOK_SECRET` before enabling webhook delivery.
-- Exact judge eval hooks:
-  - `POST /api/eval/conversations` accepts `{"awb", "tms_api_key"}` (reads the NDR from TMS sandbox with that key, unwrapping paginated `GET /v1/ndr?awb=...`) and returns `{"conversation_id", "messages": [{"text"}], ...}`.
-  - `POST /api/eval/conversations/{id}/messages` accepts `{"text"}` (reuses the transient per-conversation TMS key in memory) and returns `{"messages": [{"text"}], ...}` after acting and writing back to the TMS.
-  - Keep `EVAL_ENABLED=true` on the judge deployment; `APP_ENV=production` does not disable these routes.
-- Run the supplied 300-case benchmark with `python scripts\evaluate_samples.py` from `backend` (uses `mock://tms`, skips 2,000-row seeding, freezes clock to Wednesday `2026-12-23` so offsets `0..3` avoid Sunday collisions, reports outcome accuracy + estimated ₹/rescue cost):
-  - Current deterministic result: **300/300 (100.0%)**, estimated **₹1.53 / rescue** (unit-cost basis: `COST_PER_MESSAGE_INR=0.35`, `COST_PER_LLM_CALL_INR=0.08`, LLM off).
+| Variable | Required | Purpose |
+|---|---|---|
+| `APP_ENV` | Yes | `development` or `production` (production enforces `OPS_PASSWORD` and disables fixture seeding). |
+| `DATABASE_URL` | Yes | SQLite URL locally or PostgreSQL URI in production (`postgres://` and `postgresql://` both supported). |
+| `TMS_BASE_URL` | Yes | `mock://tms` locally or `https://d2fx6o52qv8n2b.cloudfront.net` for the sandbox. |
+| `TMS_API_KEY` | Live mode | Sandbox API key for background polling (never commit). |
+| `TMS_WEBHOOK_SECRET` | Optional | Shared secret validating `X-TMS-Webhook-Secret` on `/api/webhooks/tms`. |
+| `OPS_PASSWORD` | Prod | Password protecting `/api/ops/*`, `/api/brands/*`, `/api/chat/conversations`, and `/api/eval/samples`. |
+| `EVAL_ENABLED` | Yes (judging) | Keeps `/api/eval/conversations` hooks enabled even when `APP_ENV=production`. |
+| `POLL_INTERVAL_SECONDS` | Optional | Background poll cadence (default `60`, floor `15`). |
+| `FRONTEND_ORIGIN` | Prod | Exact Vercel origin allowlisted by CORS (no trailing `/`). |
+| `VITE_API_BASE_URL` | Frontend | Deployed backend base URL (set in Vercel; never `localhost` in production). |
+| `LLM_ENABLED` | Optional | Defaults to `false` (zero third-party egress). Set `true` with `LLM_PROVIDER` (`gemini`/`groq`/`ollama`/`openai`/`anthropic`) and `LLM_API_KEY` to enable guarded Tier-3 fallback (never sends `ADDRESS_ISSUE`). |
+| `VOICE_CALL_WEBHOOK_URL` | Optional | Outbound voice provider URL; if empty, voice-call escalation runs in simulated mode. |
 
-## Live TMS
+---
 
-The hackathon sandbox gives each API key its own copy of the NDR test data. Create a tenant and key from PowerShell:
+## Verification & Benchmarks
+
+```powershell
+cd backend
+pytest -v                        # 58 passed (agent, NLU, TMS retries, eval contract, safety, analytics, manual resolve)
+python scripts\evaluate_samples.py  # 300/300 (100.0%), perfect diagonal confusion matrix, ~₹1.53/rescue
+```
+
+```powershell
+cd frontend
+npm run build                    # TypeScript check (tsc -b) + Vite production build
+```
+
+### Live TMS Sandbox Quick Test
+
+Create a throwaway sandbox tenant key from PowerShell:
 
 ```powershell
 $tenant = Invoke-RestMethod -Method Post `
   -Uri "https://d2fx6o52qv8n2b.cloudfront.net/v1/sandbox/tenants" `
   -ContentType "application/json" `
-  -Body '{"name":"rudresh-staging"}'
-$tenant
+  -Body '{"name":"reviewer-check"}'
+$tenant.api_key
 ```
 
-Copy the returned API key into the backend's local `.env` or hosting-provider secret settings:
-
-```dotenv
-TMS_BASE_URL=https://d2fx6o52qv8n2b.cloudfront.net
-TMS_API_KEY=<your-sandbox-key>
-```
-
-Never commit or share the key. To verify it from PowerShell, substitute the key locally; the command sends it only in the Authorization header:
-
-```powershell
-$headers = @{ Authorization = "Bearer <your-sandbox-key>" }
-Invoke-RestMethod `
-  -Uri "https://d2fx6o52qv8n2b.cloudfront.net/v1/ndr?status=open&page=1&per_page=5" `
-  -Headers $headers
-```
-
-Set `TMS_BASE_URL` and `TMS_API_KEY` on the backend, then let its poller ingest the sandbox NDRs. Open `/ops`, enter `OPS_PASSWORD`, choose a conversation, and copy its secure customer chat link. Confirm a re-attempt there, then verify one re-attempt in `GET /v1/shipments/{awb}`. The app supplies idempotency keys to prevent duplicate writes. Evaluation calls may also supply a per-request `X-TMS-API-Key` header or `tms_api_key` field; it is used transiently and is not stored in the database.
-
-Keep `EVAL_ENABLED=true` on the judge deployment. In production, pilot fixtures are not seeded automatically; the polling worker ingests the sandbox events. The ops console requires `OPS_PASSWORD`; production refuses ops access if it is missing. Set `FRONTEND_ORIGIN` to the exact deployed UI origin.
+---
 
 ## Deployment
 
-- `render.yaml` and `backend/Dockerfile` configure the API and PostgreSQL on Render. Set `TMS_API_KEY`, `OPS_PASSWORD`, and `FRONTEND_ORIGIN` as Render secrets/environment values. Set `TMS_WEBHOOK_SECRET` if using webhooks. Keep the configured `EVAL_ENABLED=true` for judging.
-- `frontend/vercel.json` configures the Vite UI. Set the Vercel project root directory to `frontend` and `VITE_API_BASE_URL` to the deployed API URL before building.
-- No live deployment is created by this repository: hosting accounts, domain choice, and credentials must be supplied by the operator.
+- **Backend (Render Docker):** [render.yaml](render.yaml) and [backend/Dockerfile](backend/Dockerfile) — build from repo root (`Dockerfile Path: backend/Dockerfile`, blank Root Directory). Set `EVAL_ENABLED=true`, `APP_ENV=production`, `DATABASE_URL`, `TMS_BASE_URL`, `TMS_API_KEY`, `OPS_PASSWORD`, and `FRONTEND_ORIGIN`.
+- **Frontend (Vercel):** [frontend/vercel.json](frontend/vercel.json) — Root Directory `frontend`, env var `VITE_API_BASE_URL=https://<render-api>`, SPA rewrites for `/chat`, `/ops`, and `/analytics`.
 
-## Tests
+---
 
-```powershell
-cd backend
-pytest
-```
+## AI Usage Log
 
-For frontend type-check/build:
-
-```powershell
-cd frontend
-npm run build
-```
-
-## Pilot data and discovery
-
-The original pilot NDR events and labeled conversations are intentionally not included in source control; provide approved local copies in `data/fixtures/` when needed. Discovery assumptions, scope, metrics, and risks are in [docs/discovery.md](docs/discovery.md).
+Development of this repository used an AI coding assistant (Google Antigravity) for:
+- Auditing existing backend/frontend code against the live TMS sandbox schema and hackathon rubric.
+- Fixing TMS integration bugs (`payment-mode {"mode": "prepaid"}`, paginated `GET /v1/ndr?awb=...` unwrapping, `PREPAID_PENDING` lost-response reconciliation, multi-format pagination).
+- Building and debugging the local TF-IDF intent matcher (`nlu.py`), quick-reply buttons, analytics/ROI engine (`analytics.py`), Audit summary card, manual ops resolution, multi-provider guarded Tier-3 adapter (`llm.py`), and mobile UI fixes.
+- Writing and running pytest regression/red-team tests (`58/58` passing), the 300-sample evaluation harness (`300/300`), live sandbox smoke tests, and drafting `ARCHITECTURE.md` / documentation updates.
+- All code, safety constraints, live deployment configuration, and final verification were reviewed and approved by the author.
