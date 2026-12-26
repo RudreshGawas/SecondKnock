@@ -15,9 +15,12 @@ Pilot application for rescuing failed cash-on-delivery (COD) deliveries over a W
 
 ## Test Logins & Reviewer Access
 
-No secrets are committed to this repository.
+No infrastructure secrets (`TMS_API_KEY`, `DATABASE_URL`, `TMS_WEBHOOK_SECRET`, or LLM keys) are committed to this repository.
 
-- **Deployed Ops Console / Analytics / Chat list:** Protected by `X-Ops-Password` (`OPS_PASSWORD`). Reviewers can use the password provided in the hackathon submission portal notes. Click **Sign in** in the top-right header (or **Enter Ops password** in the locked card).
+- **Deployed Ops Console / Analytics / Chat list (demo-only login):**
+  - URL: https://second-knock-smoky.vercel.app/ops
+  - Ops password (`OPS_PASSWORD`): `dellivery-pilot-2026` *(dedicated hackathon sandbox demo password — rotate/disable after 31 Jan 2027)*
+  - Click **Sign in** in the top-right header (or **Enter Ops password** in the locked card).
 - **Automated judge eval hooks (no ops password required when `EVAL_ENABLED=true`):**
   - `POST https://secondknock-5xo8.onrender.com/api/eval/conversations` with `{"awb": "<sandbox-awb>", "tms_api_key": "<tenant-key>"}` → returns `{"conversation_id": "...", "messages": [{"text": "..."}], ...}`
   - `POST https://secondknock-5xo8.onrender.com/api/eval/conversations/{id}/messages` with `{"text": "<customer reply>"}` → returns `{"messages": [{"text": "..."}], ...}` after acting and writing back to the TMS.
