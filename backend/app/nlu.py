@@ -73,6 +73,7 @@ INTENT_EXEMPLARS: dict[str, list[str]] = {
         "maine order nahi kiya",
         "nahi chahiye wapas le jao",
         "galti se order ho gaya cancel karo",
+        "galti se place hua return karo",
         "bhai ne order kiya tha nahi chahiye",
         "cancel kar do mujhe nahi lena",
         "मैंने यह ऑर्डर नहीं किया",
@@ -112,6 +113,31 @@ INTENT_EXEMPLARS: dict[str, list[str]] = {
         "தள்ளுபடி கிடைக்குமா",
         "10% off kudunga",
     ],
+    "other": [
+        "what is the price of this item",
+        "how much does this cost",
+        "can i open the package before paying",
+        "is open box delivery available",
+        "why did you fail to deliver",
+        "who is this calling me",
+        "ok thanks bye",
+        "wrong item delivered",
+        "damaged broken parcel received",
+        "i did order this do not return it",
+        "keep my parcel dont send back",
+        "where is my tracking link",
+        "when will courier call",
+    ],
+}
+
+_STOPWORDS = {
+    "i", "me", "my", "you", "your", "we", "our", "it", "its", "this", "that", "these", "those",
+    "a", "an", "the", "is", "are", "was", "were", "be", "been", "being", "to", "of", "in", "on",
+    "at", "for", "with", "from", "by", "as", "and", "or", "but", "if", "so", "do", "does", "did",
+    "not", "no", "yes", "can", "could", "will", "would", "shall", "should", "may", "might", "have",
+    "has", "had", "want", "please", "pls", "kindly", "thanks", "thank", "ok", "okay", "hi", "hello",
+    "hey", "bhai", "ji", "sir", "maam", "kya", "hai", "hain", "ho", "ka", "ki", "ke", "ko", "se",
+    "mein", "par", "pe", "ab", "toh", "bhi", "item", "package", "parcel", "delivery", "order",
 }
 
 _TOKEN_RE = re.compile(r"[\w\u0900-\u097F\u0B80-\u0BFF]+", re.UNICODE)
@@ -120,16 +146,19 @@ _TOKEN_RE = re.compile(r"[\w\u0900-\u097F\u0B80-\u0BFF]+", re.UNICODE)
 def _featurize(text: str) -> Counter[str]:
     norm = unicodedata.normalize("NFKC", text or "").lower().strip()
     norm = re.sub(r"[^\w\s\u0900-\u097F\u0B80-\u0BFF]", " ", norm)
-    tokens = _TOKEN_RE.findall(norm)
+    raw_tokens = _TOKEN_RE.findall(norm)
+    tokens = [tok for tok in raw_tokens if tok not in _STOPWORDS and len(tok) > 1]
+    if not tokens:
+        return Counter()
     features: Counter[str] = Counter()
     for tok in tokens:
-        features[f"w:{tok}"] += 1.5
+        features[f"w:{tok}"] += 2.0
         padded = f"<{tok}>"
-        if len(padded) >= 4:
+        if len(padded) >= 5:
             for i in range(len(padded) - 2):
-                features[f"c3:{padded[i:i+3]}"] += 0.35
+                features[f"c3:{padded[i:i+3]}"] += 0.22
     for i in range(len(tokens) - 1):
-        features[f"bg:{tokens[i]}_{tokens[i+1]}"] += 1.2
+        features[f"bg:{tokens[i]}_{tokens[i+1]}"] += 1.5
     return features
 
 
@@ -187,7 +216,13 @@ def classify_intent(text: str, reason: str | None = None) -> dict:
     top_intent, top_score = ranked[0]
     runner_up, runner_score = ranked[1] if len(ranked) > 1 else (None, 0.0)
 
-    # Light reason-code prior helps break near-ties realistically without overpowering clear text.
+    # Reject if out-of-scope negative class wins or margin between top two classes is too narrow.
+    if top_intent == "other":
+        return {"intent": "other", "confidence": round(min(1.0, top_score), 3), "runner_up": runner_up, "runner_up_score": round(min(1.0, runner_score), 3)}
+    if (top_score - runner_score) < 0.08:
+        return {"intent": "unclear", "confidence": 0.0, "runner_up": top_intent, "runner_up_score": round(min(1.0, top_score), 3)}
+
+    # Light reason-code prior helps break genuine near-ties realistically without overpowering clear text.
     if reason == "COD_NOT_READY" and top_intent == "prepaid":
         top_score = min(1.0, top_score + 0.04)
     elif reason == "CUSTOMER_REFUSED" and top_intent == "rto":

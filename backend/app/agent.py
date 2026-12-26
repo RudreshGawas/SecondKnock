@@ -119,10 +119,10 @@ def is_unavailable_note(text: str) -> bool:
 
 
 def strip_negated_schedule(text: str) -> str:
-    """Remove negated day/slot phrases such as 'not morning', 'kal nahi', 'not today'."""
+    """Remove negated day/slot phrases such as 'not morning', 'dont come in morning', 'kal nahi'."""
     cleaned = unicodedata.normalize("NFKC", (text or "").replace("’", "'"))
     cleaned = re.sub(
-        r"\b(?:not|no)\s+(?:in\s+(?:the\s+)?)?"
+        r"\b(?:don'?t|do\s+not|not|no)\s+(?:come|deliver|visit|send|try)?\s*(?:in\s+(?:the\s+)?)?"
         r"(?:today|tomorrow|day\s+after\s+tomorrow|morning|afternoon|evening|night|"
         r"monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
         " ",
@@ -376,30 +376,59 @@ def valid_delivery_date(offset: int | None = None, *, target_date: date | None =
 
 def parse_slot(text: str) -> str | None:
     low = strip_negated_schedule(text).lower()
+
+    def _hour_to_slot(hour: int) -> str:
+        if 5 <= hour < 12:
+            return "morning"
+        if 12 <= hour < 17:
+            return "afternoon"
+        return "evening"
+
+    # Range like "between 4pm and 6pm" or "4-6 pm" -> use midpoint hour.
+    range_match = re.search(
+        r"\b(\d{1,2})(?::([0-5]\d))?\s*(am|pm)?\s*(?:to|and|-|–)\s*(\d{1,2})(?::([0-5]\d))?\s*(am|pm)\b",
+        low,
+    )
+    if range_match:
+        h1, m1, ap1, h2, m2, ap2 = range_match.groups()
+        end_hour = int(h2) % 12 + (12 if ap2 == "pm" else 0)
+        start_ap = ap1 or ap2
+        start_hour = int(h1) % 12 + (12 if start_ap == "pm" else 0)
+        if start_hour > end_hour and not ap1:
+            start_hour = max(0, start_hour - 12)
+        mid = round((start_hour + int(m1 or 0) / 60.0 + end_hour + int(m2 or 0) / 60.0) / 2.0)
+        return _hour_to_slot(mid)
+
     time_match = re.search(r"\b(\d{1,2})(?::([0-5]\d))?\s*(am|pm)\b", low)
     if time_match:
         hour = int(time_match.group(1)) % 12
         if time_match.group(3) == "pm":
             hour += 12
-        if 5 <= hour < 12:
-            return "morning"
-        if 12 <= hour < 17:
-            return "afternoon"
-        return "evening"
+        return _hour_to_slot(hour)
+
     time_24h_match = re.search(r"\b(?:at\s*)?([01]?\d|2[0-3]):([0-5]\d)\b", low)
     if time_24h_match:
-        hour = int(time_24h_match.group(1))
-        if 5 <= hour < 12:
-            return "morning"
-        if 12 <= hour < 17:
-            return "afternoon"
-        return "evening"
+        return _hour_to_slot(int(time_24h_match.group(1)))
+
+    # Explicit slot words take priority when paired with "baje" (e.g., "kal subah 10 baje").
     if re.search(r"\b(morning|subah|kaalai)\b|सुबह|காலை", low):
         return "morning"
-    if re.search(r"\b(afternoon|dopahar|madhiyam|pirpagal)\b|दोपहर|பிற்பகல்|மதியம்|நண்பகல்", low):
+    if re.search(r"\b(afternoon|dopahar|madhiyam|pirpagal|after\s+lunch|post\s+lunch)\b|दोपहर|பிற்பகல்|மதியம்|நண்பகல்", low):
         return "afternoon"
     if re.search(r"\b(evening|shaam|night|maalai|saayangaalam)\b|शाम|रात|மாலை|இரவு", low):
         return "evening"
+
+    # Colloquial bare-hour phrases: "after 6", "post 7", "at 6", "6 baje".
+    bare_hour = re.search(r"\b(?:after|post|past)\s*(\d{1,2})\b|\b(\d{1,2})\s*baje\b", low)
+    if bare_hour:
+        raw_h = int(bare_hour.group(1) or bare_hour.group(2))
+        if 1 <= raw_h <= 11:
+            # Delivery hours: 1-4 -> afternoon (13-16), 5-11 -> evening (17-23) for "after X"
+            if bare_hour.group(1):
+                hour = raw_h + 12 if raw_h <= 9 else raw_h
+            else:
+                hour = raw_h + 12 if 1 <= raw_h <= 7 else raw_h
+            return _hour_to_slot(hour)
     return None
 
 
@@ -415,6 +444,18 @@ def is_yes(text: str) -> bool:
 def is_no(text: str) -> bool:
     low = unicodedata.normalize("NFKC", (text or "").strip().lower())
     return low in NO_WORDS or bool(re.match(r"^(?:no|nope|nahin|nahi|नहीं|வேண்டாம்)(?:[\s,!.।]|$)", low))
+
+
+_LANDMARK_PREFIX_RE = re.compile(
+    r"(?i)^(?:near|landmark\s*:?|opposite|opp\.?|behind|beside|next\s+to|पास\s+में|பக்கத்தில்)\s+(.+)$"
+)
+_LANDMARK_INLINE_RE = re.compile(
+    r"(?i)\b(?:near|landmark\s*:?|opposite|opp\.?|behind|beside|next\s+to)\s+(.+)$|"
+    r"(?:पास\s+में|பக்கத்தில்)\s+(.+)$"
+)
+_LANDMARK_SUFFIX_RE = re.compile(
+    r"(?i)\s+(?:ke\s+paas|ke\s+pass|pakkathil|arugil|edhiril|के\s+पास|पास|அருகில்)\s*$"
+)
 
 
 def parse_address(text: str) -> dict | None:
@@ -440,33 +481,57 @@ def parse_address(text: str) -> dict | None:
         "",
         cleaned,
     ).strip(" ,.-।")
+
     landmark = ""
-    landmark_match = re.search(
-        r"(?i)(?:near|landmark|opposite|opp\.?|behind|beside|next to|पास में|பக்கத்தில்)\s+(.+)$",
-        cleaned,
-    )
-    if landmark_match:
-        landmark = landmark_match.group(1).strip(" ,.")
-        cleaned = cleaned[:landmark_match.start()].strip(" ,.")
-    else:
-        nearby_suffix = re.search(r"(?i)\s+(?:ke paas|ke pass|pakkathil|arugil|edhiril|के पास|पास|அருகில்)\s*$", cleaned)
-        if nearby_suffix:
-            before = cleaned[:nearby_suffix.start()].strip(" ,.")
-            if "," in before:
-                location = before.rsplit(",", 1)
-                landmark = location[-1].strip(" ,.")
-                cleaned = location[0].strip(" ,.")
+    line1_parts: list[str] = []
+
+    if "," in cleaned:
+        segments = [seg.strip(" ,.-।") for seg in cleaned.split(",") if seg.strip(" ,.-।")]
+        for seg in segments:
+            pref = _LANDMARK_PREFIX_RE.match(seg)
+            suf = _LANDMARK_SUFFIX_RE.search(seg)
+            if pref and not landmark:
+                landmark = pref.group(1).strip(" ,.")
+            elif suf and not landmark:
+                before = seg[:suf.start()].strip(" ,.")
+                words = before.split()
+                if re.search(r"\d", before) and len(words) >= 3:
+                    landmark = words[-1]
+                    line1_parts.append(" ".join(words[:-1]).strip(" ,."))
+                else:
+                    landmark = before
+            elif not landmark:
+                inline = _LANDMARK_INLINE_RE.search(seg)
+                if inline and inline.start() > 0:
+                    landmark = (inline.group(1) or inline.group(2) or "").strip(" ,.")
+                    head = seg[:inline.start()].strip(" ,.")
+                    if head:
+                        line1_parts.append(head)
+                else:
+                    line1_parts.append(seg)
             else:
+                line1_parts.append(seg)
+        cleaned = ", ".join(part for part in line1_parts if part)
+    else:
+        inline = _LANDMARK_INLINE_RE.search(cleaned)
+        if inline:
+            landmark = (inline.group(1) or inline.group(2) or "").strip(" ,.")
+            cleaned = cleaned[:inline.start()].strip(" ,.")
+        else:
+            suf = _LANDMARK_SUFFIX_RE.search(cleaned)
+            if suf:
+                before = cleaned[:suf.start()].strip(" ,.")
                 words = before.split()
                 if len(words) >= 3:
-                    landmark = " ".join(words[-1:])
+                    landmark = words[-1]
                     cleaned = " ".join(words[:-1]).strip(" ,.")
                 else:
                     landmark = before
                     cleaned = ""
+
     cleaned = re.sub(r"(?i)^(?:it\s+is|full\s+address)\s*[:.,-]?\s*", "", cleaned).strip(" ,.-")
     missing_fields = []
-    if len(cleaned) < 4 or not re.search(r"\d", cleaned):
+    if len(cleaned) < 3 or not re.search(r"\d", cleaned):
         missing_fields.append("house_number")
     if not landmark:
         missing_fields.append("landmark")
@@ -514,7 +579,9 @@ def create_pending_action(reason: str, text: str, shipment: dict, city: str) -> 
         if any(phrase in low for phrase in refusal):
             return {"action": "rto", "reason": "customer confirmed they did not order"}
         if any(phrase in low for phrase in ("yes", "haan", "han", "sahi", "chahiye", "want it",
-                                             "deliver", "लेना", "चाहिए", "ஆம்", "வேண்டும்")):
+                                             "लेना", "चाहिए", "ஆம்", "வேண்டும்")) or re.search(r"\bdeliver\b", low):
+            if re.search(r"\bwrong\s+item\b|\bdamaged\b|\bbroken\b", low):
+                return None
             return reattempt_action()
         offset = parse_date_offset(text)
         slot = parse_slot(text)

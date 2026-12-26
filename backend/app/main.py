@@ -30,8 +30,8 @@ from . import llm
 from . import nlu
 from .config import (
     ANTHROPIC_API_KEY, APP_ENV, COST_PER_LLM_CALL_INR, COST_PER_MESSAGE_INR, EVAL_ENABLED,
-    FRONTEND_ORIGIN, LLM_ENABLED, OPS_PASSWORD, POLL_INTERVAL_SECONDS, ROOT,
-    TMS_WEBHOOK_SECRET, VOICE_CALL_WEBHOOK_URL,
+    FRONTEND_ORIGIN, LLM_ENABLED, LLM_MAX_CALLS_PER_CONV, OPS_PASSWORD, POLL_INTERVAL_SECONDS,
+    ROOT, TMS_WEBHOOK_SECRET, VOICE_CALL_WEBHOOK_URL,
 )
 from .db import Base, SessionLocal, engine, get_db
 from .models import (
@@ -698,24 +698,36 @@ def process_customer_message(db: Session, conversation: Conversation, text: str,
     )
     interpretation = None
     if LLM_ENABLED and needs_interpretation and reason != "ADDRESS_ISSUE":
-        known_pii = [
-            str(value)
-            for value in [*customer.values(), *address.values()]
-            if isinstance(value, (str, int)) and len(str(value)) > 2
-        ]
-        history = [
-            {"sender": message.sender, "text": message.text}
-            for message in sorted(
-                conversation.messages,
-                key=lambda item: (
-                    normalized_datetime(item.created_at) if item.created_at else current_time(),
-                    item.id or 0,
-                ),
-            )[-6:]
-        ]
-        interpretation = llm.understand(
-            text, reason, conversation.pending_action, history, known_pii
-        )
+        llm_calls_so_far = db.scalar(
+            select(func.count(TimelineEvent.id)).where(
+                TimelineEvent.awb == conversation.ndr.awb,
+                TimelineEvent.event_type == "llm_called",
+            )
+        ) or 0
+        if llm_calls_so_far < LLM_MAX_CALLS_PER_CONV:
+            known_pii = [
+                str(value)
+                for value in [*customer.values(), *address.values()]
+                if isinstance(value, (str, int)) and len(str(value)) > 2
+            ]
+            history = [
+                {"sender": message.sender, "text": message.text}
+                for message in sorted(
+                    conversation.messages,
+                    key=lambda item: (
+                        normalized_datetime(item.created_at) if item.created_at else current_time(),
+                        item.id or 0,
+                    ),
+                )[-6:]
+            ]
+            interpretation = llm.understand(
+                text, reason, conversation.pending_action, history, known_pii
+            )
+            if interpretation is not None:
+                append_timeline(db, conversation.ndr.awb, "llm_called", {
+                    "conversation_id": conversation.id,
+                    "intent": interpretation.get("intent"),
+                })
     if explicit_lang and not actionable and not local_candidate and not agent.detect_stop(text):
         reply = agent.opening_message(reason, language)
     elif agent.is_greeting_only(text) and conversation.state == "collecting":
@@ -734,6 +746,25 @@ def process_customer_message(db: Session, conversation: Conversation, text: str,
         reply = policy_reply(reason, language, "abuse")
     elif refund_request or (interpretation or {}).get("intent") == "refund":
         reply = policy_reply(reason, language, "refund")
+        # Multi-intent: if customer also asked for a valid delivery day/slot, keep momentum instead of dropping it.
+        if (
+            local_candidate
+            and local_candidate.get("action") == "reattempt"
+            and action_allowed_for_brand(brand_cfg, "reattempt")
+            and not agent.OFF_TOPIC_RE.search(text)
+        ):
+            if local_candidate.get("day_offset") is not None and not valid_pending_delivery_date(local_candidate):
+                reply = f"{reply} {available_delivery_days_text(language)}"
+            elif local_candidate.get("day_offset") is not None and local_candidate.get("slot"):
+                conversation.pending_action = local_candidate
+                conversation.state = "confirming"
+                conversation.redirect_count = 0
+                reply = f"{reply} {agent.confirmation_text(local_candidate, language)}"
+            else:
+                conversation.pending_action = local_candidate
+                conversation.state = "collecting"
+                conversation.redirect_count = 0
+                reply = f"{reply} {missing_reattempt_reply(local_candidate, language)}"
     elif conversation.state == "confirming" and conversation.pending_action:
         candidate = conversation.pending_action
         if candidate.get("action") == "reattempt" and (
@@ -1009,7 +1040,7 @@ def process_customer_message(db: Session, conversation: Conversation, text: str,
                 sem_conf = sem["confidence"]
                 negated_text = agent.strip_negated(text)
                 is_negated_intent = negated_text.strip() != (text or "").replace("’", "'").strip()
-                if sem_intent == "refund" and sem_conf >= 0.28:
+                if sem_intent == "refund" and sem_conf >= 0.55:
                     append_timeline(db, conversation.ndr.awb, "semantic_matched", {
                         "conversation_id": conversation.id, "intent": "refund", "confidence": sem_conf,
                     })

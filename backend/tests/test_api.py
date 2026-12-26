@@ -29,7 +29,9 @@ def test_eval_hooks_remain_enabled_in_production_when_configured(monkeypatch):
     assert response.json()["id"] == conversation_id
 
 
-def test_confirmed_reattempt_is_written_once_and_stop_blocks_followups():
+def test_confirmed_reattempt_is_written_once_and_stop_blocks_followups(monkeypatch):
+    from datetime import date
+    monkeypatch.setattr(main.agent, "today_ist", lambda: date(2026, 12, 23))
     reattempt_id = f"test-reattempt-{uuid.uuid4().hex}"
     optout_id = f"test-stop-{uuid.uuid4().hex}"
     with TestClient(app) as client:
@@ -79,6 +81,8 @@ def test_confirmed_reattempt_is_written_once_and_stop_blocks_followups():
 
 
 def test_uncertain_write_is_queued_and_retried_with_same_idempotency_key(monkeypatch):
+    from datetime import date
+    monkeypatch.setattr(main.agent, "today_ist", lambda: date(2026, 12, 23))
     conversation_id = f"test-retry-{uuid.uuid4().hex}"
     keys = []
 

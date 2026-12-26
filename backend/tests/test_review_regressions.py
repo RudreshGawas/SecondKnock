@@ -357,6 +357,7 @@ def test_tms_poll_skips_malformed_records_without_dropping_valid_records(monkeyp
 
 
 def test_confirming_conversations_get_reminder_then_handoff_ack(monkeypatch):
+    monkeypatch.setattr(main.agent, "today_ist", lambda: date(2026, 12, 23))
     conversation_id = f"test-reminder-confirming-{uuid.uuid4().hex}"
     with TestClient(app) as client:
         client.post("/api/eval/conversations", json={
